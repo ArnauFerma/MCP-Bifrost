@@ -1,0 +1,11 @@
+# The collector image is built from the repository root. Send the daemon
+# nothing but what the Dockerfile copies: training-data/ and .bifrost/ hold
+# real worker interactions and history and must never enter a build context.
+*
+!mcp_bifrost
+!pyproject.toml
+!README.md
+!LICENSE
+!NOTICE
+**/__pycache__
+**/*.pyc

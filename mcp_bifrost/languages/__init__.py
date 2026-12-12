@@ -90,6 +90,42 @@ class ExtractionError(RuntimeError):
     """The file could not be parsed, or its symbol map is untrustworthy."""
 
 
+def find_in(syms: list[Symbol], name: str, path: Path) -> Symbol:
+    """
+    Resolve one symbol by fqn or by bare name against an already-fetched
+    symbol list.
+
+    Every adapter's own `find()` used to do this inline, each re-parsing the
+    file itself first — harmless when parsing is cheap (PHP, Python), a real
+    cost when it is not: extracting the full symbol list from a large
+    JavaScript file is a subprocess call, and `Engine.fix_symbol` needs the
+    same list twice in a row on the unchanged file — once to resolve the
+    target, once as the "before" snapshot for the symbol-set gate. Splitting
+    resolution from extraction lets a caller fetch the list once and reuse
+    it for both, at no cost to PHP or Python, which barely notice either
+    way.
+
+    Ambiguity is an error, never a guess: two symbols sharing a bare name is
+    ordinary (two methods of that name in different classes, or — in
+    JavaScript — a static and instance method of one class), and picking one
+    silently would patch the wrong body while every gate downstream stays
+    quiet, because the result is perfectly valid code in the wrong place.
+    """
+    matches = [s for s in syms if s.fqn == name] or \
+              [s for s in syms if s.name == name]
+    if not matches:
+        raise ExtractionError(
+            f"{path}: no symbol named {name!r}. "
+            f"Known: {', '.join(sorted(s.fqn for s in syms)[:20])}"
+        )
+    if len(matches) > 1:
+        raise ExtractionError(
+            f"{path}: {name!r} is ambiguous, qualify it: "
+            f"{', '.join(m.fqn for m in matches)}"
+        )
+    return matches[0]
+
+
 @runtime_checkable
 class LanguageAdapter(Protocol):
     """

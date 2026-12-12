@@ -19,12 +19,20 @@ import unittest
 
 HAS_PHP = shutil.which("php") is not None
 HAS_GIT = shutil.which("git") is not None
+HAS_NODE = shutil.which("node") is not None
+HAS_JAVAC = shutil.which("javac") is not None
 
 requires_php = unittest.skipUnless(
     HAS_PHP, "requires the php CLI binary (apt install php-cli / brew install php)"
 )
 requires_git = unittest.skipUnless(
     HAS_GIT, "requires the git binary"
+)
+requires_node = unittest.skipUnless(
+    HAS_NODE, "requires the node binary (apt install nodejs / brew install node)"
+)
+requires_java = unittest.skipUnless(
+    HAS_JAVAC, "requires a JDK, not just a JRE (apt install default-jdk / brew install openjdk)"
 )
 
 

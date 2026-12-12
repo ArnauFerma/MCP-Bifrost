@@ -106,29 +106,68 @@ def check_single_symbol(adapter, block: bytes) -> GateResult:
                       f"block defines {n} symbols, expected 1")
 
 
+def check_extraction(adapter, block: bytes) -> GateResult:
+    """
+    The extraction gate — the block we extracted is trustworthy before it is sent.
+
+    Nothing else in this module catches a mis-extraction: gate 0
+    (check_offsets) compares the bytes now on disk against the bytes we
+    extracted from the same file at the same offsets, so if nothing touched
+    the file in between it compares a value with itself; gate 1
+    (check_syntax) sees a whole reconstructed file that usually still parses
+    even if the slice boundary was wrong; check_single_symbol counts symbols
+    in the WORKER's returned block, never in our own slice. This is the same
+    call as check_single_symbol, applied to what is about to be sent rather
+    than what came back. A historical PHP bug (a block truncated by a
+    string-interpolation brace, extracted as 0 symbols instead of 1) would
+    have been caught here before a single byte reached the worker.
+    """
+    try:
+        n = adapter.count_symbols(block)
+    except Exception as e:  # noqa: BLE001 - adapter-specific failures vary
+        return GateResult(False, "extraction", f"the extracted block does not parse on its own: {e}")
+    if n != 1:
+        return GateResult(False, "extraction",
+                          f"the extracted block declares {n} symbol(s) on its own, expected exactly 1 — extraction is not trustworthy")
+    return PASS
+
+
 # --------------------------------------------------------------- gate 3
 
 # Deliberately coarse. The point is to notice that something vanished, not
 # to understand the code. False positives cost a rejection the orchestrator
 # can override; false negatives cost silent loss of logic.
 _CALL = re.compile(rb"(?:->|::)?\b([A-Za-z_]\w*)\s*\(")
-_VAR = re.compile(rb"\$([A-Za-z_]\w*)")
-_KEYWORD = re.compile(
-    rb"\b(if|else|elseif|foreach|for|while|switch|case|try|catch|finally|"
-    rb"throw|return|break|continue|yield|match)\b"
-)
+_KEYWORDS_BY_LANG: dict[str, re.Pattern] = {
+    "php": re.compile(rb"\b(if|else|elseif|foreach|for|while|switch|case|try|catch|finally|throw|return|break|continue|yield|match)\b"),
+    "python": re.compile(rb"\b(if|elif|else|for|while|try|except|finally|raise|return|break|continue|yield|with|async|await|match|case)\b"),
+    "javascript": re.compile(rb"\b(if|else|for|of|in|do|while|switch|case|try|catch|finally|throw|return|break|continue|yield|await|async|instanceof|typeof)\b"),
+    "java": re.compile(rb"\b(if|else|for|while|do|switch|case|try|catch|finally|throw|return|break|continue|yield|instanceof|synchronized)\b"),
+}
+# Only PHP sigils its variables, so this check is meaningful only there —
+# for the others vars is always the empty set on both sides, which is honest
+# (recorded as "not checked" by construction) rather than silently comparing
+# nothing while claiming to.
+_VARS_BY_LANG: dict[str, re.Pattern | None] = {
+    "php": re.compile(rb"\$([A-Za-z_]\w*)"),
+    "python": None,
+    "javascript": None,
+    "java": None,
+}
 
 
-def _substance(block: bytes) -> dict[str, set[bytes]]:
+def _substance(block: bytes, lang: str) -> dict[str, set[bytes]]:
+    keyword_re = _KEYWORDS_BY_LANG.get(lang, _KEYWORDS_BY_LANG["php"])
+    var_re = _VARS_BY_LANG.get(lang, _VARS_BY_LANG["php"])
     return {
         "calls": set(_CALL.findall(block)),
-        "vars": set(_VAR.findall(block)),
-        "keywords": set(_KEYWORD.findall(block)),
+        "vars": set(var_re.findall(block)) if var_re else set(),
+        "keywords": set(keyword_re.findall(block)),
     }
 
 
 def check_substance(before: bytes, after: bytes,
-                    allow_removal: bool = False) -> GateResult:
+                    allow_removal: bool = False, lang: str = "php") -> GateResult:
     """
     Gate 3 — nothing disappeared that we did not ask to remove.
 
@@ -142,11 +181,13 @@ def check_substance(before: bytes, after: bytes,
     rule it out, and the risk grows with block size.
 
     Set `allow_removal` when the instruction is explicitly about deleting
-    something.
+    something. `lang` selects the keyword/variable patterns above; pass the
+    adapter's own `.name`. Defaults to PHP's patterns for backward
+    compatibility with callers that predate this parameter.
     """
     if allow_removal:
         return PASS
-    b, a = _substance(before), _substance(after)
+    b, a = _substance(before, lang), _substance(after, lang)
     lost = {k: sorted(x.decode("utf-8", "replace") for x in b[k] - a[k])
             for k in b}
     lost = {k: v for k, v in lost.items() if v}
@@ -155,6 +196,82 @@ def check_substance(before: bytes, after: bytes,
     parts = [f"{k}: {', '.join(v[:6])}" for k, v in lost.items()]
     return GateResult(False, "substance",
                       "the block lost " + "; ".join(parts))
+
+
+def check_new_calls_exist(before: bytes, after: bytes, known_names: set[str],
+                          lang: str = "php") -> GateResult:
+    """
+    Gate 1, narrow (docs/architecture.md §5) — a call the block INTRODUCED
+    (present in `after`, absent in `before`) must name something this
+    file's own symbol map already knows about.
+
+    Not a general callee-existence check: that fails closed wrongly and
+    often, because inherited methods live in a parent class this file's own
+    symbol map does not contain, and dynamic dispatch defeats it entirely.
+    Restricting to calls the edit itself introduced narrows the question to
+    the one RF-13 actually found: did the worker invent a function that
+    does not exist, rather than legitimately call one that lives elsewhere.
+    `known_names` is the bare names from this file's own symbol map (e.g.
+    the caller's `before_syms`) — pass method/function names, not
+    fully-qualified ones, since call sites use the bare name.
+
+    Off by default, like check_substance: false positives here are every
+    built-in and every imported function this file's own map cannot see,
+    and the rate should be measured on real code before this is armed.
+    """
+    keyword_re = _KEYWORDS_BY_LANG.get(lang, _KEYWORDS_BY_LANG["php"])
+    b_calls = {m.decode("utf-8", "replace") for m in _CALL.findall(before)}
+    a_calls = {m.decode("utf-8", "replace") for m in _CALL.findall(after)}
+    introduced = a_calls - b_calls
+    if not introduced:
+        return PASS
+    # A call name that is also a language keyword is a false match from the
+    # regex (`switch (...)`, `catch (...)`), never an invented callee.
+    keywords = {k.decode("utf-8", "replace") for k in keyword_re.findall(after)}
+    unknown = sorted(n for n in introduced
+                     if n not in known_names and n not in keywords)
+    if not unknown:
+        return PASS
+    return GateResult(
+        False, "new_calls",
+        "the block calls " + ", ".join(unknown[:6]) +
+        " — not in this file's own symbol map"
+    )
+
+
+
+# ---------------------------------------------------------- gate 3, semantic
+
+def check_semantic_review(result_ok: bool, verdict: str | None,
+                          reason: str | None,
+                          call_error: str | None = None) -> GateResult:
+    """
+    Gate 3, the version a regex cannot be — a second, independent worker call
+    judging the one question `check_substance` could only guess at: did this
+    block lose logic the instruction did not ask to remove?
+
+    `result_ok`/`verdict`/`reason`/`call_error` come straight off the
+    WorkerResult of that second call (worker.py, mode="review") — this
+    function does the pure judgment, the caller (engine.py) does the I/O, the
+    same split every other gate here follows.
+
+    Fails closed on a broken review call. `check_substance` fails open when
+    it cannot tell (that is why it ships off by default) because a coarse
+    regex is not evidence either way; a call that errored is not evidence
+    either, but "nothing reaches disk until a gate that can fail says so"
+    means silence is not a pass.
+    """
+    if not result_ok or verdict is None:
+        return GateResult(False, "semantic_review",
+                          f"review call failed: {call_error or 'no answer'}")
+    v = verdict.strip().lower()
+    if v.startswith("pass"):
+        return PASS
+    return GateResult(
+        False, "semantic_review",
+        reason or (f"reviewer verdict: {v[:200]}" if v
+                   else "reviewer returned an empty verdict")
+    )
 
 
 # --------------------------------------------------------------- size limit

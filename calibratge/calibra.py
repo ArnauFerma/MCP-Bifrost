@@ -12,7 +12,7 @@ single line of the MCP server gets written:
 Per case it measures:
   json_ok       the worker returns valid JSON with the expected keys
   offsets_ok    the block on disk is byte-identical to what we sent
-  php_ok        the resulting file passes `php -l`
+  syntax_ok     the resulting file passes the language's own syntax check (`php -l`, `ast.parse`, ...)
   sig_ok        the method signature is unchanged
   perimeter_ok  everything outside the range is byte-identical
                 (kept only to demonstrate that this can never fail — see
@@ -21,7 +21,7 @@ Per case it measures:
   identity_ok   (identity task only) the block comes back byte for byte
   no_loss       (additive tasks) no original line disappeared
 
-Dependencies: none. Python stdlib plus the `php` binary.
+Dependencies: none beyond the mcp_bifrost package already in this repository, plus whichever language binary the target codebase needs (`php` for PHP, none for Python).
 
 Usage:
     export DEEPSEEK_API_KEY=sk-...
@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -45,12 +46,17 @@ import urllib.request
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from mcp_bifrost.engine import ADAPTERS, adapter_for  # noqa: E402
+
 # The codebase to calibrate against. Point it at your own: the harness picks
 # real methods out of it, so a synthetic fixture would measure nothing useful.
 TARGET_ROOT = Path(os.environ.get("BIFROST_TARGET", ".")).resolve()
 TARGET_GLOB = os.environ.get("BIFROST_TARGET_GLOB", "**/*.php")
 
-EXTRACT_PHP = Path(__file__).parent.parent / "mcp_bifrost" / "languages" / "extract.php"
 RESULTS_DIR = Path(__file__).parent / "results"
 
 # The endpoint is configurable so the harness can measure the worker you
@@ -89,34 +95,32 @@ HARD RULES:
 
 # ---------------------------------------------------------------- helpers
 
-def php_symbols(path: Path) -> dict:
-    """Exact symbol map via token_get_all (extract.php)."""
-    r = subprocess.run(
-        ["php", str(EXTRACT_PHP), str(path)],
-        capture_output=True, text=True,
-    )
-    if r.returncode != 0:
-        raise RuntimeError(f"extract.php ha fallat a {path}: {r.stderr.strip()}")
-    return json.loads(r.stdout)
+def extract_symbols(path: Path) -> list:
+    """Every symbol in `path`, via the same LanguageAdapter the server itself uses — not a PHP-only path any more."""
+    return adapter_for(path).symbols(path)
 
 
-def php_lint(source: bytes) -> tuple[bool, str]:
-    """`php -l` against in-memory content. Works in bytes: the offsets
-    token_get_all() reports are byte offsets, and mixing them with character
-    indices corrupts any file containing accented characters."""
-    with tempfile.NamedTemporaryFile("wb", suffix=".php", delete=False) as fh:
-        fh.write(source)
-        tmp = fh.name
-    try:
-        r = subprocess.run(["php", "-l", tmp], capture_output=True, text=True)
-        return r.returncode == 0, (r.stdout + r.stderr).strip()
-    finally:
-        os.unlink(tmp)
+def check_syntax(source: bytes, lang: str) -> tuple[bool, str]:
+    """
+    Syntax validation via the same adapter the server itself uses for this
+    language (`ADAPTERS[lang].validate`) — `php -l` for PHP, `ast.parse` for
+    Python, and so on as new languages are added. Works in bytes throughout:
+    an adapter's own offsets may be byte offsets, and mixing them with
+    character indices corrupts any file containing multi-byte characters.
+    """
+    return ADAPTERS[lang].validate(source)
 
 
-def signature(block: str) -> str | None:
-    """Normalised method signature, used to detect alterations."""
-    m = re.search(r"function\s+&?\s*(\w+)\s*\((.*?)\)", block, re.S)
+def signature(block: str, lang: str = "php") -> str | None:
+    """Normalised method signature, used to detect alterations. The keyword differs per language: PHP and JavaScript both declare with `function`, Python with `def`, Java with neither (just a name followed by parentheses)."""
+    patterns = {
+        "php": r"function\s+&?\s*(\w+)\s*\((.*?)\)",
+        "javascript": r"^(?:\s*(?:/\*.*?\*/|//[^\n]*))*\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:static\s+)?(?:get\s+|set\s+)?(?:function\s*\*?\s*)?(?:const\s+|let\s+|var\s+)?(#?[\w$]+)\s*(?:=\s*(?:async\s*)?(?:function\s*\*?\s*)?)?\(([^)]*)\)",
+        "python": r"def\s+(\w+)\s*\((.*?)\)",
+        "java": r"(\w+)\s*\(([^()]*?)\)\s*(?:\{|throws)",
+    }
+    pattern = patterns.get(lang, patterns["php"])
+    m = re.search(pattern, block, re.S)
     if not m:
         return None
     params = re.sub(r"\s+", " ", m.group(2)).strip()
@@ -136,7 +140,7 @@ def strip_fences(text: str) -> str:
     t = text.strip()
     if t.startswith("```"):
         lines = t.splitlines()
-        if lines[0].lstrip("`").strip() in ("", "php", "python", "py"):
+        if lines[0].lstrip("`").strip() in ("", "php", "python", "py", "js", "jsx", "javascript", "mjs", "java"):
             lines = lines[1:]
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
@@ -155,9 +159,10 @@ TASKS = {
     ),
     # Additive and checkable: no original line may disappear.
     "phpdoc": (
-        "Add a PHPDoc block immediately above the function declaration, "
-        "documenting @param for each parameter and @return. Keep the "
-        "function body and every existing line untouched."
+        "Add a documentation comment block immediately above the function declaration, "
+        "in this language's own doc-comment convention (PHPDoc for PHP, JSDoc for JavaScript), "
+        "documenting each parameter and the return value. Keep the function body and every "
+        "existing line untouched."
     ),
     # Behavioural: the actual use case.
     "guard": (
@@ -172,6 +177,8 @@ TASKS = {
 class Case:
     file_path: str
     fqn: str
+    lang: str
+    kind: str
     task: str
     start_byte: int
     end_byte: int
@@ -186,19 +193,27 @@ def pick_cases(limit: int) -> list[Case]:
     for f in sorted(TARGET_ROOT.glob(TARGET_GLOB)):
         if "vendor" in f.parts or "node_modules" in f.parts:
             continue
-        data = php_symbols(f)
-        whole = f.read_bytes()   # PHP offsets are byte offsets
-        for s in data["symbols"]:
-            if s["abstract"] or s["n_lines"] < 4 or s["n_lines"] > 60:
+        try:
+            lang = adapter_for(f).name
+            syms = extract_symbols(f)
+        except ValueError:
+            continue   # no adapter for this extension — not a candidate file
+        whole = f.read_bytes()   # adapter offsets are byte offsets
+        for s in syms:
+            if s.abstract or s.n_lines < 4 or s.n_lines > 60:
                 continue
-            candidates.append((f, s, whole, data["symbols"]))
+            candidates.append((f, s, whole, syms, lang))
 
+    # Shuffle once so each run samples a different spread across files;
+    # a fixed seed would make every calibration run sample the identical
+    # cases forever, which is itself a kind of overfitting.
+    random.shuffle(candidates)
     if not candidates:
         return []
 
     # Size buckets: small (<10), medium (10-25), large (>25).
     def bucket(s):
-        n = s["n_lines"]
+        n = s.n_lines
         return 0 if n < 10 else (1 if n <= 25 else 2)
 
     by_bucket: dict[int, list] = {0: [], 1: [], 2: []}
@@ -215,21 +230,23 @@ def pick_cases(limit: int) -> list[Case]:
             if i > 30:
                 break
             continue
-        f, s, whole, siblings = b.pop(len(b) // 2)  # from the middle, not the extremes
+        f, s, whole, siblings, lang = b.pop(len(b) // 2)  # from the middle, not the extremes
         task = tasks[len(cases) % len(tasks)]
         # ctx: sibling signatures, as the spec prescribes.
         ctx = [
-            f"{o['fqn']}()" for o in siblings
-            if o["fqn"] != s["fqn"]
+            f"{o.fqn}()" for o in siblings
+            if o.fqn != s.fqn
         ][:8]
         cases.append(Case(
             file_path=str(f),
-            fqn=s["fqn"],
+            fqn=s.fqn,
+            lang=lang,
+            kind=s.kind,
             task=task,
-            start_byte=s["start_byte"],
-            end_byte=s["end_byte"],
-            n_lines=s["n_lines"],
-            src=whole[s["start_byte"]:s["end_byte"]].decode("utf-8"),
+            start_byte=s.start_byte,
+            end_byte=s.end_byte,
+            n_lines=s.n_lines,
+            src=whole[s.start_byte:s.end_byte].decode("utf-8"),
             ctx=ctx,
         ))
         i += 1
@@ -316,7 +333,7 @@ def evaluate(case: Case, response: dict | None, meta: dict) -> dict:
     r["fences"] = clean != raw
 
     original = Path(case.file_path).read_bytes()
-    clean_b = net.encode("utf-8")
+    clean_b = clean.encode("utf-8")
     nou = original[:case.start_byte] + clean_b + original[case.end_byte:]
 
     # Offset guard: the block currently in the file must be exactly
@@ -325,15 +342,17 @@ def evaluate(case: Case, response: dict | None, meta: dict) -> dict:
     r["offsets_ok"] = original[case.start_byte:case.end_byte] == case.src.encode("utf-8")
 
     # --- gate 1: syntax
-    r["php_ok"], message = php_lint(nou)
-    if not r["php_ok"]:
-        r["php_error"] = message.splitlines()[0] if message else ""
+    r["syntax_ok"], message = check_syntax(nou, case.lang)
+    if not r["syntax_ok"]:
+        r["syntax_error"] = message.splitlines()[0] if message else ""
 
-    # --- gate 2: signature unchanged
-    sig_before, sig_after = signature(case.src), signature(clean)
-    r["sig_ok"] = sig_before is not None and sig_before == sig_after
-    if not r["sig_ok"]:
-        r["sig_before"], r["sig_after"] = sig_before, sig_after
+    # --- gate 2: signature unchanged (method-shaped symbols only — a
+    # container's own declaration has no "name(params)" signature to check)
+    if case.kind == "function":
+        sig_before, sig_after = signature(case.src, case.lang), signature(clean, case.lang)
+        r["sig_ok"] = sig_before is not None and sig_before == sig_after
+        if not r["sig_ok"]:
+            r["sig_before"], r["sig_after"] = sig_before, sig_after
 
     # --- perimeter: kept only to demonstrate RF-1 empirically. It passes
     # every time, including when the resulting file is broken.
@@ -353,7 +372,7 @@ def evaluate(case: Case, response: dict | None, meta: dict) -> dict:
     # --- additive: no original line may have disappeared
     if case.task == "phpdoc":
         orig_lines = [l.strip() for l in case.src.splitlines() if l.strip()]
-        new_lines = set(l.strip() for l in net.splitlines())
+        new_lines = set(l.strip() for l in clean.splitlines())
         lost = [l for l in orig_lines if l not in new_lines]
         r["no_loss"] = not lost
         if lost:
@@ -378,9 +397,6 @@ def main() -> int:
     if not TARGET_ROOT.is_dir():
         print(f"BIFROST_TARGET is not a directory: {TARGET_ROOT}",
               file=sys.stderr)
-        return 2
-    if not EXTRACT_PHP.exists():
-        print(f"missing {EXTRACT_PHP}", file=sys.stderr)
         return 2
 
     print(f"worker:  {MODEL} at {WORKER_BASE}")
@@ -411,7 +427,7 @@ def main() -> int:
     print()
     for i, c in enumerate(cases, 1):
         payload = {
-            "lang": "php",
+            "lang": c.lang,
             "sym": c.fqn,
             "intent": TASKS[c.task],
             "ctx": c.ctx,
@@ -422,7 +438,7 @@ def main() -> int:
         r = evaluate(c, response, meta)
         results.append(r)
 
-        gates = [k for k in ("json_ok", "offsets_ok", "php_ok", "sig_ok",
+        gates = [k for k in ("json_ok", "offsets_ok", "syntax_ok", "sig_ok",
                               "perimeter_ok", "indent_ok", "identity_ok",
                               "no_loss")
                   if k in r]
@@ -438,7 +454,7 @@ def main() -> int:
     # --- summary
     print("\n" + "=" * 62)
     total = len(results)
-    for porta in ("json_ok", "offsets_ok", "php_ok", "sig_ok", "perimeter_ok",
+    for porta in ("json_ok", "offsets_ok", "syntax_ok", "sig_ok", "perimeter_ok",
                   "indent_ok", "identity_ok", "no_loss"):
         aplicables = [r for r in results if porta in r]
         if not aplicables:

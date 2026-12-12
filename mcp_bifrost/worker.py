@@ -7,12 +7,14 @@ reusable worker class. Dependencies: stdlib only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 
@@ -46,6 +48,85 @@ HARD RULES:
 7. The code in `src` has been normalised to zero indentation. Return `out` at zero indentation too. Do not add leading whitespace to the outermost lines.
 8. An EMPTY `src` means you are AUTHORING new code, not transforming it. `out` must then be the complete new code, written from `intent` and any exemplar in `ctx`. Never return an empty `out` — there is nothing to leave unchanged."""
 
+# For describe_symbol / summarise_file: the worker reads, never writes. The
+# transform prompt's hard rules ("out is a drop-in replacement", "preserve
+# indentation") are actively wrong instructions for a question-answering
+# call, so this is a separate prompt rather than a repurposed `intent`.
+QUERY_SYSTEM_PROMPT = """You are a code-reading assistant, not a code editor. You receive a JSON payload describing one piece of code and a question about it. You answer in JSON, nothing else.
+
+INPUT KEYS:
+  lang     language of the code
+  sym      the symbol or file being described
+  intent   the question to answer
+  ctx      optional extra context, for reference only
+  src      the code to read
+
+OUTPUT KEYS (JSON object, nothing else):
+  out   your answer, in plain prose. As short as accurately answers `intent`.
+  why   unused, leave empty
+
+HARD RULES:
+1. Answer only `intent`. Do not rewrite, restate, or reproduce `src` wholesale.
+2. `out` is prose, not code — no markdown fences, no code blocks.
+3. Be exact and concrete. Say so if you are not sure, rather than guessing."""
+
+# For the semantic-review gate: a second, independent call that never saw the
+# first call's reasoning, asked one narrow question. A regex (gates.py,
+# check_substance) cannot tell a dropped `if` branch from a refactor; this
+# asks a model instead, and only about removal — never style, naming, or
+# whether the change was otherwise a good idea.
+REVIEW_SYSTEM_PROMPT = """You are a code reviewer checking ONE thing: whether a rewritten block silently dropped logic that the instruction never asked to remove. You answer in JSON, nothing else.
+
+INPUT KEYS:
+  lang     language of the code
+  sym      the symbol being checked
+  intent   the instruction given to whoever produced `after`
+  before   the code before the change
+  after    the code after the change
+
+OUTPUT KEYS (JSON object, nothing else):
+  verdict  "pass" if nothing was lost beyond what `intent` asked for, "fail" otherwise
+  why      one short sentence: what is missing if it fails, or why it passes
+
+HARD RULES:
+1. Judge only removed or lost logic — a dropped branch, a removed call, a simplified try/catch. Not style, naming, formatting, or additions.
+2. If `intent` explicitly asks to remove something, that removal is expected and is not a failure.
+3. When genuinely unsure, answer "pass" — this check exists to catch clear, unrequested loss, not to second-guess every diff."""
+
+# Selects the system prompt and the JSON key the answer travels in. Keyed by
+# payload["mode"]; absent or unrecognised falls back to "transform", so every
+# existing caller that never set `mode` is unaffected.
+_MODES: dict[str, tuple[str, str]] = {
+    "transform": (SYSTEM_PROMPT, "out"),
+    "query": (QUERY_SYSTEM_PROMPT, "out"),
+    "review": (REVIEW_SYSTEM_PROMPT, "verdict"),
+}
+
+
+def system_prompt_for(mode: str) -> str:
+    """
+    The exact system prompt text a given `mode` sends — the same lookup
+    `run()` does internally, exposed for callers (Vör, mcp_bifrost/vor.py)
+    that need to record what was actually sent without duplicating
+    `_MODES`' own mapping. Unrecognised modes fall back to "transform",
+    matching `run()`'s own fallback exactly.
+    """
+    return _MODES.get(mode, _MODES["transform"])[0]
+
+
+def prompt_version(system_prompt: str) -> str:
+    """
+    A short, stable fingerprint of the exact prompt text a call used.
+
+    Derived rather than hand-maintained: a version number only someone
+    remembers to bump goes stale the first time it is forgotten, and this
+    project's whole point is not depending on that kind of discipline. Any
+    edit to a prompt constant changes its hash, so the log always reflects
+    what was actually sent — which is what makes "did tightening rule 7
+    help?" answerable from `calibratge/registre.py` instead of from memory.
+    """
+    return hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()[:8]
+
 
 # ---------------------------------------------------------------- helpers
 
@@ -58,7 +139,7 @@ def strip_fences(text: str) -> str:
         # and not the other left an unrecognised tag — ```ruby, say — with
         # its opening fence still in the code and its closing fence gone,
         # which is a worse block than the one that arrived.
-        if lines[0].lstrip("`").strip() in ("", "php", "python", "py"):
+        if lines[0].lstrip("`").strip() in ("", "php", "python", "py", "js", "jsx", "javascript", "mjs", "java"):
             lines = lines[1:]
             if lines and lines[-1].strip() == "```":
                 lines = lines[:-1]
@@ -82,6 +163,42 @@ class WorkerResult:
     cache_hit: int | None     # cache hit tokens
     request_bytes: int        # length of JSON payload sent, utf-8 bytes
     response_bytes: int       # length of JSON response received, utf-8 bytes
+    # Fingerprint of the system prompt this call actually used. Optional and
+    # last so every existing `WorkerResult(...)` construction — in worker.py
+    # itself and across the test suite — keeps working unchanged; only
+    # `run()` sets it for real, from `prompt_version()`.
+    prompt_ver: str | None = None
+    # The worker model identifier this call actually used (e.g.
+    # "deepseek-chat"), for Vör (mcp_bifrost/vor.py) to attribute training
+    # data to the model that produced it.
+    model: str | None = None
+    # Name of the configured entity (see mcp_bifrost/entities.py) that served
+    # this call. Distinct from `model`: two entities may run the same model
+    # identifier at different endpoints, so the entity name is what the
+    # operational log records and what makes a fallback attributable after the
+    # fact. Left None by a plain worker that was not built from an entity
+    # configuration.
+    entity: str | None = None
+    # When `ok` is False, which kind of failure this was: "transport" for
+    # anything where the endpoint did not return a usable HTTP response
+    # (connection refused, timeout, an HTTP error status), or "content" for a
+    # response that arrived intact but whose body was not the JSON object this
+    # call asked for. None when `ok` is True. The distinction matters rather
+    # than a single boolean: a pool only fails over on "transport", because a
+    # "content" failure is the model being bad rather than the endpoint being
+    # down, and silently retrying that on a stronger model would hide a quality
+    # problem behind a larger bill.
+    failure_kind: str | None = None
+    # What Vör records, for the training-log spec. `raw` is the answer text
+    # exactly as the API returned it (the `content` string, before parsing and
+    # before fences are stripped) or, for a failed call, whatever body came
+    # back. All None on a worker that does not set them; Vör then falls back
+    # to `out`.
+    raw: str | None = None
+    finish_reason: str | None = None
+    http_status: int | None = None
+    request_params: dict | None = None
+    provider: str | None = None
 
 
 # ---------------------------------------------------------------- protocol
@@ -145,6 +262,7 @@ class DeepSeekWorker:
         model: str | None = None,
         timeout: int = 180,
         base_url: str | None = None,
+                entity: str | None = None,
     ):
         """Initialize the worker.
 
@@ -199,25 +317,46 @@ class DeepSeekWorker:
         self.model = model
         self.timeout = timeout
         self.base_url = base_url
+        self.entity = entity
 
     def run(self, payload: dict) -> WorkerResult:
-        """Execute a transformation task.
+        """Execute a worker call.
 
         Args:
             payload: Dictionary with keys: lang, sym, intent, ctx, src, and
-                     optionally indent.
+                     optionally indent. An optional `mode` key selects the
+                     system prompt and the JSON key the answer travels in —
+                     "transform" (default, unchanged), "query" for a
+                     read-only describe/summarise call, or "review" for the
+                     semantic-review gate. `mode` is consumed here and never
+                     sent on the wire; the prompts above already say what
+                     each mode's real keys mean.
 
         Returns:
             WorkerResult with the outcome, timing, and token usage.
         """
+        # `_call` has many exits; what Vör needs about the exchange (raw
+        # answer, status, finish reason, request parameters) is collected in
+        # `meta` on the way and attached once, here, so no exit can forget it.
+        meta: dict = {}
+        res = self._call(payload, meta)
+        return replace(res, **meta)
+
+    def _call(self, payload: dict, meta: dict) -> WorkerResult:
         t0 = time.time()
+
+        mode = payload.get("mode", "transform")
+        system_prompt, output_key = _MODES.get(mode, _MODES["transform"])
+        this_prompt_ver = prompt_version(system_prompt)
+        wire_payload = {k: v for k, v in payload.items() if k != "mode"}
 
         # Prepare request body
         body_dict = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                {"role": "system", "content": system_prompt},
+                {"role": "user",
+                 "content": json.dumps(wire_payload, ensure_ascii=False)},
             ],
             "response_format": {"type": "json_object"},
             "temperature": 0.0,
@@ -225,6 +364,13 @@ class DeepSeekWorker:
         }
         body = json.dumps(body_dict).encode("utf-8")
         request_bytes = len(body)
+        meta["request_params"] = {
+            "temperature": body_dict["temperature"],
+            "max_tokens": body_dict["max_tokens"],
+            "response_format": body_dict["response_format"],
+        }
+        meta["provider"] = ("deepseek" if self.base_url == API_URL_BASE
+                            else urllib.parse.urlsplit(self.base_url).netloc)
 
         # Make request
         url = f"{self.base_url}/chat/completions"
@@ -239,14 +385,19 @@ class DeepSeekWorker:
 
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                meta["http_status"] = resp.status
                 response_data = resp.read()
                 response_bytes = len(response_data)
+                meta["raw"] = response_data.decode("utf-8", "replace")
                 data = json.loads(response_data.decode("utf-8"))
         except urllib.error.HTTPError as e:
             # HTTPError is itself a response object: reading it without
             # closing it leaks the socket, once per failed call.
+            meta["http_status"] = e.code
             with e:
-                error_body = e.read().decode("utf-8")[:400]
+                full_body = e.read().decode("utf-8", "replace")
+                meta["raw"] = full_body
+                error_body = full_body[:400]
             ms = int((time.time() - t0) * 1000)
             return WorkerResult(
                 ok=False,
@@ -260,6 +411,10 @@ class DeepSeekWorker:
                 cache_hit=None,
                 request_bytes=request_bytes,
                 response_bytes=0,
+                prompt_ver=this_prompt_ver,
+                model=self.model,
+                entity=self.entity,
+                failure_kind="transport",
             )
         except Exception as e:  # noqa: BLE001
             ms = int((time.time() - t0) * 1000)
@@ -275,19 +430,46 @@ class DeepSeekWorker:
                 cache_hit=None,
                 request_bytes=request_bytes,
                 response_bytes=0,
+                prompt_ver=this_prompt_ver,
+                model=self.model,
+                entity=self.entity,
+                failure_kind="transport",
             )
 
         ms = int((time.time() - t0) * 1000)
 
         # Extract usage info
-        usage = data.get("usage", {})
+        # `"usage": null` is a body some compatible servers send; `.get`
+        # with a default only covers the key being absent.
+        usage = (data.get("usage") if isinstance(data, dict) else None) or {}
+        if not isinstance(usage, dict):
+            usage = {}
         tokens_in = usage.get("prompt_tokens")
         tokens_out = usage.get("completion_tokens")
         cache_hit = usage.get("prompt_cache_hit_tokens")
 
         # Parse response content
+        finish_reason = None
         try:
-            content = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            finish_reason = choice.get("finish_reason")
+            meta["finish_reason"] = finish_reason
+            content = choice["message"]["content"]
+            # The exact answer string, before anything parses or strips it.
+            meta["raw"] = content if isinstance(content, str) else meta.get("raw")
+            if finish_reason == "length":
+                # Cut off at max_tokens: what arrived is a prefix of an
+                # answer, and a prefix that happens to parse is not one.
+                return WorkerResult(
+                    ok=False, out=None, why=None, diff_stat=None,
+                    error="worker output truncated (finish_reason=length): "
+                          "the answer hit max_tokens",
+                    ms=ms, tokens_in=tokens_in, tokens_out=tokens_out,
+                    cache_hit=cache_hit, request_bytes=request_bytes,
+                    response_bytes=response_bytes,
+                    prompt_ver=this_prompt_ver, model=self.model,
+                    entity=self.entity, failure_kind="content",
+                )
             response_json = json.loads(content)
         except Exception as e:  # noqa: BLE001
             return WorkerResult(
@@ -302,44 +484,82 @@ class DeepSeekWorker:
                 cache_hit=cache_hit,
                 request_bytes=request_bytes,
                 response_bytes=response_bytes,
+                prompt_ver=this_prompt_ver,
+                model=self.model,
+                entity=self.entity,
+                failure_kind="content",
             )
 
         # Validate response structure
-        if not isinstance(response_json, dict) or "out" not in response_json:
+        if not isinstance(response_json, dict) or output_key not in response_json:
             return WorkerResult(
                 ok=False,
                 out=None,
                 why=None,
                 diff_stat=None,
-                error="response missing 'out' key or not a dict",
+                error=f"response missing {output_key!r} key or not a dict",
                 ms=ms,
                 tokens_in=tokens_in,
                 tokens_out=tokens_out,
                 cache_hit=cache_hit,
                 request_bytes=request_bytes,
                 response_bytes=response_bytes,
+                prompt_ver=this_prompt_ver,
+                model=self.model,
+                entity=self.entity,
+                failure_kind="content",
             )
 
         # Extract output
-        out_raw = response_json["out"]
+        out_raw = response_json[output_key]
         if not isinstance(out_raw, str):
             return WorkerResult(
                 ok=False,
                 out=None,
                 why=None,
                 diff_stat=None,
-                error=f"`out` is not a string but {type(out_raw).__name__}",
+                error=f"`{output_key}` is not a string but {type(out_raw).__name__}",
                 ms=ms,
                 tokens_in=tokens_in,
                 tokens_out=tokens_out,
                 cache_hit=cache_hit,
                 request_bytes=request_bytes,
                 response_bytes=response_bytes,
+                prompt_ver=this_prompt_ver,
+                model=self.model,
+                entity=self.entity,
+                failure_kind="content",
             )
 
+        # `strip_fences` targets code fences; a query/review answer is prose
+        # and is never expected to carry one, but stripping is harmless if a
+        # model adds one anyway.
         out = strip_fences(out_raw)
         why = response_json.get("why")
         diff_stat = response_json.get("diff_stat")
+
+        # These land in the patch log, where a non-string cannot be bound; a
+        # write whose log row fails is a write nobody can trace or undo.
+        for field_name, value in (("why", why), ("diff_stat", diff_stat)):
+            if value is not None and not isinstance(value, str):
+                return WorkerResult(
+                    ok=False,
+                    out=None,
+                    why=None,
+                    diff_stat=None,
+                    error=f"`{field_name}` is not a string but "
+                          f"{type(value).__name__}",
+                    ms=ms,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cache_hit=cache_hit,
+                    request_bytes=request_bytes,
+                    response_bytes=response_bytes,
+                    prompt_ver=this_prompt_ver,
+                    model=self.model,
+                    entity=self.entity,
+                    failure_kind="content",
+                )
 
         return WorkerResult(
             ok=True,
@@ -353,4 +573,7 @@ class DeepSeekWorker:
             cache_hit=cache_hit,
             request_bytes=request_bytes,
             response_bytes=response_bytes,
+            prompt_ver=this_prompt_ver,
+            model=self.model,
+            entity=self.entity,
         )

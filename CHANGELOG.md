@@ -6,7 +6,534 @@ changed, and why it was wrong before.
 Versions follow [semantic versioning](https://semver.org/). Dates are the day
 the version was tagged.
 
+## 0.2.0 — 2026-12-12
+
+The first release published since 0.1.8 (and to PyPI since 0.1.5): it
+carries 0.1.10 to 0.1.13 below, which were developed but never released,
+plus everything in this section. The minor bump marks the scale — Java and
+JavaScript, named worker entities, Vör and the central collector, and the
+gitleaks pass. From this version a GitHub release publishes to PyPI and the
+MCP registry (`.github/workflows/publish.yml`).
+
+### Changed — the project lives at ArnauFerma/MCP-Bifrost
+
+The `FixemBCN` GitHub account no longer exists; the repository moved to
+`ArnauFerma/MCP-Bifrost` and the old URLs only redirect. Every link,
+`pyproject.toml`'s URLs and `server.json` now point at the new home, and
+**the MCP registry name changes to `io.github.ArnauFerma/mcp-bifrost`**: the
+registry authenticates a namespace by the GitHub account that owns it, so
+`io.github.FixemBCN/…` can no longer be published to. That old entry stays
+at 0.1.5. The PyPI package name, `mcp-bifrost`, is unchanged.
+
+### Added — gitleaks as Heimdall's optional second pass
+
+Heimdall's pattern list is kept by hand. Run side by side with gitleaks
+8.30.1 on secrets with valid shapes, the two turned out complementary:
+gitleaks caught Twilio, GitLab, DigitalOcean, Shopify, Postman and Slack app
+tokens that Heimdall would have sent; Heimdall caught connection strings
+with a password and `sk-proj-` keys that gitleaks let through.
+
+- **Four new Heimdall patterns**, redactable and high-confidence:
+  `twilio-api-key`, `gitlab-token` (`glpat-`, `gldt-`, `glptt-`, `glrt-`),
+  `digitalocean-token` (`dop_v1_`, `doo_v1_`, `dor_v1_`), `shopify-token`.
+  No added cost.
+- **gitleaks pass** (`heimdall.Gitleaks`): when a usable gitleaks is on
+  PATH, it scans the already-redacted text right before every worker call
+  (write, read, generation and review paths) and blocks on any finding,
+  reported as `gitleaks:<rule>` under the `heimdall` gate. It runs with
+  `--redact`, reads only rule and line, takes its input on stdin, and fails
+  closed (`gitleaks-error`) on a crash, timeout or unreadable report. It is
+  skipped when Heimdall already blocks. It costs ~0.7s per call.
+- **`BIFROST_GITLEAKS`** = `auto` (default), `off` or `required` (refuse to
+  start without one). A project `.gitleaks.toml` is honoured. The startup
+  line and `status` report which passes run and, if gitleaks is off, why.
+- **An old gitleaks is detected, not trusted.** Ubuntu's packaged 8.16 has no
+  `stdin` command (added in 8.19) and exits 1 with an empty report on every
+  call. Fail-closed would have read that as a failure and refused every
+  send, so `auto` now probes `gitleaks stdin --help` first and leaves the
+  pass off, with the reason, when it fails.
+- The test suite sets `BIFROST_GITLEAKS=off` for the servers it starts.
+  `tests/test_gitleaks.py` builds the pass explicitly, mostly against a fake
+  binary that can crash and time out on demand, and once against the real
+  binary. Each test was seen to fail against deliberately broken code (20
+  mutations). CI's full job installs gitleaks 8.30.1, pinned by sha256.
+
+### Added — consent hardening for Vör
+
+- **Agent hook.** `hook-guard` now denies `Edit`/`Write`/`MultiEdit`/`NotebookEdit`
+  of any `vor-consent.json` and `Bash` commands that mention it or run
+  `vor on|enable|forget` (also `mcp-bifrost-vor ...`); the one-shot override does
+  not apply. Other `Bash` calls get the neutral answer, no reminder. `init-hook`
+  also wires `Bash` and `MultiEdit|NotebookEdit` matchers. A guard against agents,
+  not a boundary against someone with shell access.
+- **Consent trail.** The consent file now keeps the exact text shown. Sync ships
+  the record (`consents` table: project, agreed_at, text_sha256, text, store,
+  central_url, os_user) before the training rows, once per distinct
+  (sha, agreed_at). The collector stores it in ops.db (`consents`, per machine,
+  checked `sha256(text) == text_sha256`), refuses (409) interactions of a project
+  without a consent record and outcomes of an unknown interaction, deletes it with
+  `delete_project`, and the summary page shows "consent since ..." per project.
+  Rows already on a server are untouched.
+
+### Changed — the collector's training tables are insert-only
+
+- **`interactions` can no longer be overwritten.** A row is inserted by its
+  random `uid` and a re-sent uid changes nothing (as `outcomes` already
+  behaved), so a second machine cannot rewrite another's data. What changed
+  after a record was made travels as an event: `vor.update_applied` now also
+  appends an `applied` event, `vor export` lets it supply `applied.patch` /
+  `applied.files_after`, and sync ships interactions once, by rowid (an old
+  `stamp\trowid` mark is read as its rowid).
+
+### Added — `vor forget`, and deleting a project properly
+
+- **`vor forget [--local]`** deletes a project's Vör data: the collector's rows
+  first (`POST /forget`, machine token), then the consent file and
+  `.bifrost/vor.db` here. It needs a terminal (no bypass, like `vor on`); if
+  the collector fails nothing is deleted. `history.db` is not touched.
+- **`POST /forget`** only for a project the calling machine has itself sent
+  rows for (`project_machines` in `ops.db`, filled on every ingest and
+  backfilled from existing rows).
+- **Bug fixed:** `delete-project` left a project's `outcomes` rows behind
+  (verify summaries). One function, `delete_project`, now serves the admin
+  command and the route; the command prints the counts and asks `[y/N]`
+  (`--yes` when there is no terminal).
+
+### Changed — safer URLs, no redirects
+
+- `http://` is accepted only for loopback, Tailscale (100.64.0.0/10,
+  `*.ts.net`); anything else needs `https://`. Sync, `vor forget` and the
+  health check never follow a redirect.
+
+### Removed — migration and development paths
+
+- The collector's shared-token (`--token-env`) and no-token modes, bare-string
+  token entries, `migrate-store`, `insert_rows`; it refuses to start with no
+  registered token. `mcp-bifrost-sync --legacy-db/--project-name`, the
+  content-derived uid/eid fallbacks, and the old `active.vor` marker notice.
+- `deploy/collector/compose.yaml` and `.env.example`: `install.sh` is the only
+  install path. One port everywhere, 8797; the base image is pinned by digest;
+  no personal address is left in the tracked files.
+
 ---
+
+## 0.1.13 — 2026-09-06
+
+### Added — named worker entities, ordered per role
+
+Until now a single worker, built from three environment variables at one
+call site in `server.py`, served every call. This release adds
+`mcp_bifrost/entities.py`: named entities in a TOML file, an ordered
+preference list per role, and fallback between them.
+
+- **`.bifrost/entities.toml`** declares `[entities.<name>]` tables
+  (`base_url`, `model`, and optionally `api_key_env`, `timeout`, `enabled`)
+  and a `[roles]` table mapping each of `transform`, `query` and `review` to
+  an ordered list of entity names.
+- **`WorkerPool`** implements the same `run(payload) -> WorkerResult`
+  protocol as the existing worker, so it drops into the single construction
+  site and `engine.py`'s ten-odd call sites were untouched by the change.
+- **`mcp-bifrost-worker`** (`init | list | use | enable | disable`) reads and
+  edits that file. Like `mcp-bifrost-status` it never constructs a worker, so
+  it needs no API key to print what is configured.
+
+**Role assignment, not failover, is the reason this exists.** `worker.py` has
+had three modes since 0.1.9 — `transform`, `query` and `review` — with
+genuinely different requirements, and no way to point them at different
+models. The `review` mode backs the semantic-review gate, whose entire job is
+to catch a worker silently dropping logic; running it on the same model that
+wrote the code, or on a weaker one, makes it a rubber stamp. That was not
+expressible before and now is.
+
+### Added — scheduled reachability probing, so a switched-off machine costs one check rather than a timeout per call
+
+Fallback alone was not enough. With a local endpoint first in a role's order,
+every call made while that machine was off paid its full connect timeout
+before falling back, and the only remedy was to edit the configuration and
+restart the server.
+
+The pool now probes reachability **once at the start of a session, then every
+ten dispatches** (`PROBE_INTERVAL`), and skips entities it has seen fail.
+That interval is the tradeoff, stated plainly: probing every call would spend
+a round trip each time; probing never is where this started. Once plus every
+tenth costs roughly a tenth of a round trip per call, and a machine that
+comes back online is picked up again with no restart.
+
+The probe is a `GET {base_url}/models` with a 5-second timeout
+(`PROBE_TIMEOUT_S`), deliberately far shorter than a worker call because it
+only asks whether anything is listening. It never sends a completion and
+never spends worker tokens. Three states are distinguished — `up`, `down`
+(nothing usable came back) and `error` (answered with an HTTP status) —
+because a refused connection and a 401 have different fixes.
+
+**The probe is advisory, never authoritative.** It checks a different
+endpoint than the one that does the work, so when every candidate for a role
+looks down the pool tries them anyway and lets the real call produce the real
+error. A gateway serving completions but not listings must not be able to
+take the whole pool offline on the strength of a check that proves nothing
+about the real path.
+
+Only probing that is actually needed happens: an entity that is not a
+candidate for the role being dispatched is never probed at all, and
+`probe_interval=0` disables the mechanism entirely, which is what the tests
+use so none of them touches a network.
+
+### Added — a `health` table, because `patches` structurally cannot hold this
+
+An endpoint that was never reachable produced no patches, so the previous
+release's `entity` column could not see it: the pool fell over and the
+attempt left no trace anywhere but stderr. `health` records `entity`,
+`state`, `detail` and `ms` per transition, `mcp-bifrost-status` renders it
+under **Worker health**, and it is the only place a machine that was off all
+afternoon appears at all.
+
+Two deliberate choices. A separate table, because a probe is not a patch and
+mixing them would corrupt every per-patch aggregate in `status.py`. And only
+state *changes* are written — a row per probe would make the table grow with
+traffic rather than with events, burying the one thing it exists to show.
+
+### Added — `mcp-bifrost-worker add`
+
+Adding an entity previously meant hand-editing the TOML. `add NAME
+--base-url URL --model M [--api-key-env VAR] [--timeout N] [--disabled]`
+creates the file when there is none (with all three roles pointing at the new
+entity, since a configuration whose only entity is unused would be useless),
+and otherwise adds to the existing one **without touching `roles`** — adding
+an endpoint must never silently start routing work to it. It refuses to
+redefine an existing name, and when the new entity ends up in no role it says
+so and prints the `use` command that would wire it in.
+
+### Added — `entity` column on the operational log, ahead of the feature that needs it
+
+`patches` records tokens, timing, gate outcome and a prompt fingerprint, but
+not which model produced the row. With one worker that was redundant. With a
+pool it is load-bearing: a rejection rate grouped only by `(porta,
+prompt_ver)` silently averages two models together, and a run that produced
+such rows cannot be re-attributed afterwards.
+
+The column was therefore added and wired through `WorkerResult` *before* the
+pool that makes fallback possible, so no run ever produces rows that cannot
+be attributed. `mcp-bifrost-status` grew a "By entity" section and a
+gate × entity detail table, both suppressed when the log contains only
+unattributed rows, so existing logs print exactly as before.
+
+### Why fallback is deliberately narrow
+
+`WorkerResult` gained a `failure_kind` of `"transport"` or `"content"`, and
+the pool falls over **only** on `"transport"` — a refused connection, a
+timeout, an HTTP error. A `"content"` failure is returned to the caller
+unchanged.
+
+The distinction is the point. A content failure is the model being bad, not
+the endpoint being down; silently retrying it on a stronger model would hide
+a quality problem behind a larger bill, and the gates plus the bounded retry
+added in 0.1.11 already handle a bad response. Falling over on both would
+have been one line shorter and would have made the local-worker measurement
+this project still owes itself impossible to read.
+
+Every fallback is recorded in the log's `entity` column, warned once to
+stderr, and surfaced once per process in the tool response — the same
+once-per-process shape `vor.warning_banner` uses, and for the reason its
+docstring gives.
+
+### Precedence, stated loudly
+
+If `BIFROST_WORKER_BASE_URL` or `BIFROST_WORKER_MODEL` is set, the
+environment wins **wholesale** and the file is ignored entirely. That keeps
+every existing installation working untouched and gives CI a one-line
+override. `mcp-bifrost-worker list` reports when it is happening and prints
+both the effective configuration and the ignored one, because a silent
+override is the failure class this project refuses to ship.
+
+API keys are referenced by environment-variable *name* only, never by value:
+a configuration file pleasant to edit is a configuration file that eventually
+gets committed.
+
+### Measured — the first local worker, which is why the fallback rule matters
+
+`qwen2.5-coder:7b` (Q4_K_M) over Ollama on a LAN machine, run against this
+repository's own Python with `calibratge/calibra.py`. Eight of nine cases
+completed before a wall-clock limit, and they split by task class:
+**identity 3/3 byte-identical, guard 3/3 applied, docblock 0/3.** All three
+docblock failures were caught by gates — one lost lines, one produced
+unparseable code, one did both — so nothing reached disk, but a third of the
+task classes failed outright. Valid JSON and unfenced output on 8/8, because
+Ollama compiles `response_format: {"type":"json_object"}` into a grammar
+constraint. Latency: 6.9–8.6 s warm on a two-line function, 36 s cold, over
+a minute per case on real 6–56 line methods, against DeepSeek's 2.6 s mean.
+
+This is the first entry in the README's worker-compatibility table other
+than DeepSeek, and it is the concrete argument for the fallback rule above:
+a local worker that fails a whole task class is exactly the thing you need
+the log to attribute, and exactly the thing a failover on content failures
+would have hidden.
+
+### Fixed — two defects found by writing the tests, not by reading the code
+
+- `load()` accepted a file whose entities were declared under a mistyped
+  top-level table (`[entity.x]` rather than `[entities.x]`), producing a
+  roster with zero entities that then fell through to the environment default
+  without a word — precisely the silent substitution this module exists to
+  prevent. Unknown top-level tables and a file declaring no entities are now
+  both hard errors. `tests/test_entities.py` records the typo that caused it.
+- The pool notice added to `server.py` initially interpolated a bound method
+  instead of calling it, and passed the suite only because every worker
+  double in the tests lacks a `notice` attribute, so the branch was never
+  taken. Both the engine and the worker lookups are now defensive.
+
+---
+
+## 0.1.12 — 2026-09-03
+
+### Added — the Tier 1/2 items from an independent second-round delegation
+review (`brainstorm/delegation-surface-2.md`)
+
+An Opus review of what else could be delegated to the worker through
+bifrost, done independently of the author, found the remaining surface was
+narrow: not a new kind of task, but existing gate/retry/fan-out machinery
+wired to only some of the paths that could use it. Every Tier 1 and Tier 2
+item it named was implemented in this release:
+
+- **`verify` on `fix_range`, `insert_symbol` and `insert_case`**, which
+  previously had no way to be gated on a caller-supplied check at all —
+  `fix_range` most of all, since it already skips extraction, gate 2 and
+  the post-write symbol-set check, leaving `verify` as the only gate that
+  restores parity with `fix_symbol`. Forwarded through `patch_group`'s
+  dispatch table too.
+- **Retry widened past `verify`** to every gate whose message names
+  something a second attempt can act on: `syntax`, `single_symbol`,
+  `symbol_set`, `case_set`, `substance`, the new `new_calls` gate below,
+  and (`create_file` only) `nonempty`. Still never retried: `heimdall`,
+  `heimdall-restore`, `budget`, `offsets` (the file changed underneath us —
+  re-resolve, don't regenerate), and `extraction` (our own bug, not the
+  worker's). Shared `_reject()` closure and a module-level
+  `_RETRIABLE_GATES` set in `_run`, `_generate` and `_insert_case`.
+- **`summarise_files`**, a multi-file fan-out for the one read-only tool
+  that costs zero adapter calls per file in every language —
+  `describe_symbol`/`classify_symbols` were deliberately left single-target
+  for now, since their fan-out needs the symbol enumeration to run inside
+  the worker-call pool or Java's cost is dominated by a serial scan
+  (measured, not assumed, in `brainstorm/calibration-java.md`).
+- **The worker's own `why`, surfaced on a successful write** —
+  `Outcome.why`, shown as `OK +3/-1 — worker: <claim>`, explicitly labelled
+  as the worker's self-report rather than this tool's verdict, since no
+  gate checks it.
+- **One `verify` per batch on `fix_symbols`**, not per target, with
+  whole-batch rollback reusing `patch_group`'s existing `_abort` — which
+  symbol broke the check is left to the caller to localise by re-running
+  half the batch, rather than building a bisection with an unbounded worst
+  case into the gate.
+- **`gates.check_new_calls_exist`**, the gate 1 narrowing
+  `docs/architecture.md` §5 named and never built: does a call the block
+  *introduced* (not one it merely kept) name something the file's own
+  symbol map already knows about. Wired as `Engine(callee_gate=False)` /
+  `BIFROST_CALLEE_GATE`, off by default like `substance_gate` — its
+  false-positive rate on real code (inherited methods, dynamic dispatch)
+  has not been measured yet.
+- **Fixed: Vör's `gate_outcome`/`porta` columns were never written.** The
+  one call site recording a worker interaction fired before any gate had
+  run, so every row in the training corpus was unlabelled and the label
+  `training-data-format.md` says filtering depends on was computed a few
+  lines later and dropped. `vor.record_interaction` now returns the row
+  id; a new `vor.update_outcome` labels it once the gate's decision is
+  known, wired at all eight call sites in `engine.py`.
+
+Tests: `tests/test_tier_upgrades.py` (new), `tests/test_vor.py`,
+`tests/test_server.py`.
+
+---
+
+## 0.1.11 — 2026-09-03
+
+### Added — bounded retry on a `verify` failure
+
+`brainstorm/delegation-surface.md` §5 named this the natural next step
+once `verify` existed (v0.1.7): a failed check has one piece of
+information the worker did not have on its first try — what the check
+actually complained about — so instead of returning the failure straight
+away, `fix_symbol`/`fix_range`'s shared `_run` and `create_file` now hand
+the command's own output back as extra context and try again, up to
+`Engine(verify_retries=2)` more times (the constructor default; `0`
+restores the exact original one-shot behaviour). Every other gate
+(heimdall, single-symbol, substance, semantic review, symbol-set) still
+returns immediately with no retry — only a `verify` failure retries,
+because it is the only one that hands back a reason a second attempt could
+act on. The file is reverted between attempts exactly as it already was on
+a single failure, so a retried `fix_symbol` re-applies against the
+original bytes rather than compounding onto a bad write.
+`tests/test_verify.py`.
+
+This closes the gap the document's own framing named: "the natural next
+step, if it is wanted, is a bounded retry... a loop with a counter and a
+gate at the end of each pass." The other item that document left open —
+measuring how often generated tests survive `verify` at all — is unrelated
+and still pending real worker use (see `CLAUDE.md`).
+
+---
+
+## 0.1.10 — 2026-08-29
+
+### Added — `status`, a read-only tool for "is this thing actually working"
+
+Installed live for the first time this session (`.mcp.json` pointed at this
+checkout, a real `DEEPSEEK_API_KEY` wired in), the natural next question was
+"how would I know it's doing anything?" — every other tool answers one
+patch at a time; nothing reported the aggregate.
+
+`status` reads the same operational log every other tool already writes to
+— no worker call, no gate, nothing new recorded — and reports: calls made,
+tokens spent, estimated orchestrator-context tokens saved (the same upper-
+bound formula `calibratge/registre.py` uses, now shared from
+`mcp_bifrost/status.py` so the two cannot drift), rejections grouped by
+gate, pass rate by `prompt_ver`, remaining `Budget`, which worker/endpoint
+is configured, and how long this connection has been up. `session_only`
+narrows it to the current connection; the default also shows the whole log.
+
+Consolidating the saving formula into a shipped module (rather than leaving
+it duplicated in `calibratge/registre.py`, which is dev-only tooling not
+part of the installed package) turned up the same class of bug 0.1.9 fixed
+in `classify_symbols`: nothing had exercised `estimated_saving` against a
+row with a present-but-NULL byte column until this report tried to sum one.
+Fixed in the shared function directly, with a test that reproduces it
+(`tests/test_status.py`), so `classify_symbols`' equivalent fix in log.py
+0.1.9 stops being the only thing standing between a NULL column and a crash.
+
+### Fixed — six findings from a `/code-review` pass, planned in
+`brainstorm/outstanding-bugs-fix-plan.md` and applied in that order
+
+- **`PatchLog`'s schema migration was a check-then-act.** Two server
+  processes opening the same pre-`prompt_ver` `.bifrost/history.db` could
+  both see the column missing and both run `ALTER TABLE ... ADD COLUMN`; the
+  loser crashed the whole server on `duplicate column name`. Now the
+  duplicate-column error is caught and treated as the race's correct
+  outcome — the column exists, which is all the migration wanted — while
+  any other `OperationalError` still propagates. `tests/test_log.py`.
+- **`hooks.py`'s deny gate silently failed to fire for a relative path with
+  no `cwd` in the payload.** An unresolved relative path has an empty
+  `.parents`, so the `.mcp.json` walk only ever checked one directory and
+  the scope check failed for every file not sitting at the repository root
+  — exactly the edits the gate exists to block. Falls back to this
+  process's own `cwd` when the payload has none, then resolves the path
+  before the walk. `tests/test_hooks.py`.
+- **`semantic_review` and `substance_gate` were unreachable from the
+  installed server.** Both were documented as `Engine(...)` constructor
+  arguments, but `server.py`'s `main()` hardcoded `Engine(worker, DB_PATH)`
+  with no way to pass either from a `.mcp.json` `env` block. Added
+  `BIFROST_SEMANTIC_REVIEW` and `BIFROST_SUBSTANCE_GATE` (`server.py`'s
+  `_flag()`); both default off, so behaviour is unchanged unless set.
+  `tests/test_server.py`. README, the manual, the comparison doc and this
+  changelog's own 0.1.9 entry now name the env var alongside the
+  constructor argument.
+- **The read-only tools (`describe_symbol`, `summarise_file`,
+  `classify_symbols`) were stricter than the write path for identical
+  input.** They refused outright on any Heimdall finding, where `fix_symbol`
+  and friends redact a redactable secret to a placeholder and send the rest.
+  A secret the write path would have handled safely made the lower-risk
+  read tools the ones that blocked. Both read paths now share `Engine.
+  _screen_read`, `_run`'s posture minus the return leg — a placeholder is
+  never restored into a prose answer, because that would put the credential
+  into the orchestrator's context, the one place Heimdall exists to keep it
+  out of. An unredactable finding (a PEM private key header, say) still
+  blocks. This changes the contract for a redactable secret: three existing
+  tests that asserted the old blocking behaviour were rewritten, not
+  deleted, to assert the new one. `tests/test_delegation_surface.py`.
+- **`classify_symbols` never logged its own rejections.** A Heimdall block
+  or a worker failure inside one symbol's classification surfaced only in
+  the tool's own return message, never as a row in the operational log —
+  so `status`'s "top rejections" line, and `registre.py`'s gate breakdown,
+  silently undercounted this tool's failures, and a failed call's tokens
+  escaped the budget entirely. Fixed alongside the read-path redaction
+  change above, since both touch the same `one()` closure: rejections are
+  now collected off the worker-pool thread (SQLite forbids a cross-thread
+  connection) and logged with the gate that caused them, and a failed call
+  now spends its budget. `tests/test_delegation_surface.py`.
+- **`registre.py` duplicated aggregation `status.py` already centralises.**
+  The finding that reported this named the wrong file — `calibra.py`
+  aggregates per-case calibration booleans, not log rows, and stays
+  untouched — but `registre.py`'s jobs/gate/prompt-version reporting really
+  was the same arithmetic as `status._summarise`/`format_alltime`, printed
+  with different padding. `registre.py` now translates its own column
+  vocabulary back to the log's (`_as_log_rows`) and calls `format_alltime`
+  directly; its output wording changes slightly (`saved (est.)` for
+  `estimated saving`, `time in worker` for `time`) with no downstream
+  parser affected. `format_alltime` gained a `detail` flag, off by default,
+  so `status` and `statuscli.py`'s output is unchanged, and a new gate ×
+  prompt-version cross-tab (`status._summarise`'s `by_gate_pv`) that
+  `registre.py` renders and the live tools do not. Also fixed: the
+  "All-time" header claimed "1 session(s)" for rows with no `session`
+  column at all, which is every row `registre.py` reads. `tests/
+  test_registre.py`.
+
+### Added — the delegation surface, widened per brainstorm/delegation-surface.md
+
+Everything the worker did until now was writing a block someone else had
+already decided to write. This release moves four more tasks onto it,
+without changing the trust model: every new call keeps the same one-shot
+`payload → Heimdall → worker` shape the write tools already use, so Heimdall
+covers it by construction.
+
+**`describe_symbol` / `summarise_file`** — read-only. The gate apparatus in
+`gates.py` exists to protect the file; a call that writes nothing needs none
+of it, only Heimdall, because the code still leaves the machine to be read.
+The worker reads a symbol or a file in its own cheap tokens and answers in a
+few sentences the orchestrator never had to load the body for.
+
+**`classify_symbols`** — filter or classify every symbol in a file by one
+yes/no question ("which of these methods touch the database?"). Symbols are
+enumerated for free (the language's own parser, no API cost); the worker
+judges each in parallel, reusing `fix_symbols`' fan-out, and only a list of
+matching names comes back.
+
+**Semantic review** (`Engine(semantic_review=True)`, or `BIFROST_SEMANTIC_REVIEW=1`
+for the installed server, which has no constructor to pass an argument to) —
+the worker-judged alternative to `check_substance` (gate 3), which has stayed
+off by default since 0.1.0 because a regex cannot tell a dropped `if` branch
+from a refactor. This asks a model instead, in a second call that never sees
+the first one's reasoning — a worker marking its own homework is not a gate.
+Fails closed: a broken review call rejects the write rather than passing it
+through, the opposite posture from `check_substance`'s fail-open default,
+because absence of a verdict is not evidence either way and "nothing reaches
+disk until a gate that can fail says so" means silence does not count as one.
+
+Both `semantic_review` and `substance_gate` shipped reachable only from
+`Engine`'s constructor, with no way to turn either on for the installed
+server started from a `.mcp.json` entry — an env var (`BIFROST_SEMANTIC_REVIEW`,
+`BIFROST_SUBSTANCE_GATE`) closes that gap; see `mcp_bifrost/server.py`'s
+`_flag()`.
+
+**`prompt_ver`** — every worker call now fingerprints the exact system
+prompt it used (`worker.prompt_version()`, a hash, not a hand-maintained
+number that goes stale the first time someone forgets to bump it) and logs
+it alongside `porta`. `calibratge/registre.py` groups rejections by gate ×
+prompt version and reports pass rate by prompt version, which is what turns
+"did tightening rule 7 reduce the indentation failures?" into a query
+instead of a guess. Existing databases migrate the new column on next open;
+`registre.py` itself degrades gracefully against one that has not been
+reopened yet.
+
+Test generation gated by `verify` (`create_file(model_from=..., verify=...)`)
+needed no new code — it shipped in 0.1.7 — only real use to measure whether
+the worker's tests survive the gate often enough to repay the round trip.
+That measurement could not be run in this environment (no worker credentials
+configured) and is left for the first session that has them.
+
+### Fixed — `registre.py` crashed on a row with no byte counts
+
+`saving()` computed `e.get("src_b", 0) + e.get("out_b", 0)`, which only
+supplies the default when the key is *absent*. A column that exists but was
+never set on a given row comes back from sqlite as `None`, not absent, and
+`classify_symbols`'s first log entries were exactly that — read-only, so
+nothing populated `src_b`/`out_b` — which crashed the whole report on
+`None + None` the first time one reached it. Both sides fixed: the missing
+columns are now recorded, and `saving()` no longer assumes `.get`'s default
+covers a `NULL` value.
+
+Deliberately not delegated, and why: choosing which symbols need a change
+(no gate catches a silent omission), writing the instruction (that is the
+orchestrator's understanding of the ask), `docgen` prose (would contradict
+"never invents anything"), and multi-turn autonomous editing (breaks the
+one-call-one-patch trust model Heimdall relies on). See
+`brainstorm/delegation-surface.md` §4 for the full reasoning.
 
 ## 0.1.8 — 2026-08-29
 

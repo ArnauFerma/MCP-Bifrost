@@ -17,8 +17,19 @@ import os
 import sys
 from pathlib import Path
 
+from . import __version__
+from .budget import Budget
 from .engine import Engine
-from .worker import DeepSeekWorker
+
+from . import centralview, config as _config, heimdall, sync as _sync, vor as _vor
+from .vor import warning_banner
+
+# Tools that never call the worker: Vör's per-call banner is for the calls
+# whose code and answer are stored, so these do not carry it.
+_NO_WORKER_TOOLS = frozenset({
+    "status", "revert_patch", "revert_session", "publish_session",
+    "export_docs", "central_status",
+})
 
 # Where the operational log lives, relative to the project being patched.
 DB_PATH = Path(os.environ.get("BIFROST_DB", ".bifrost/history.db"))
@@ -55,8 +66,22 @@ TOOLS = [
                     "type": "array",
                     "description": "Objects with 'file_path' and "
                                    "'symbol_name'. An optional per-target "
-                                   "'instruction' overrides the shared one.",
-                    "items": {"type": "object"},
+                                   "'instruction' overrides the shared one, "
+                                   "and an optional per-target "
+                                   "'allow_secrets' (boolean) sends that one "
+                                   "target's flagged content in clear, as in "
+                                   "fix_symbol — recorded in the log.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "file_path": {"type": "string"},
+                            "symbol_name": {"type": "string"},
+                            "instruction": {"type": "string"},
+                            "context": {"type": "array",
+                                        "items": {"type": "string"}},
+                            "allow_secrets": {"type": "boolean"},
+                        },
+                    },
                 },
                 "instruction": {"type": "string",
                                 "description": "Applied to every target that "
@@ -64,6 +89,16 @@ TOOLS = [
                 "max_parallel": {"type": "integer",
                                  "description": "Concurrent worker calls, "
                                                 "default 6."},
+                "verify": {
+                    "type": "string",
+                    "description": "Optional shell command run ONCE after "
+                                   "every write in the batch has landed, "
+                                   "cwd the repo root. Non-zero exit rolls "
+                                   "back every write this call made, in "
+                                   "reverse order, and returns the "
+                                   "command's output instead of reporting "
+                                   "success.",
+                },
             },
             "required": ["targets"],
         },
@@ -146,8 +181,134 @@ TOOLS = [
                 "instruction": {"type": "string"},
                 "context": {"type": "array", "items": {"type": "string"}},
                 "allow_secrets": {"type": "boolean"},
+                "verify": {
+                    "type": "string",
+                    "description": "Optional shell command run after the "
+                                   "write lands, cwd the repo root. "
+                                   "Non-zero exit reverts the write and "
+                                   "returns the command's output instead "
+                                   "of reporting success.",
+                },
             },
             "required": ["file_path", "start_line", "end_line", "instruction"],
+        },
+    },
+    {
+        "name": "describe_symbol",
+        "description": (
+            "Read-only: ask what one function, method or class does, without "
+            "loading its body into your own context. The worker reads the "
+            "symbol and answers in a few sentences; nothing is written, so "
+            "none of the write gates apply — only Heimdall, since the code "
+            "still leaves the machine to be read. Cheapest way to understand "
+            "a symbol before deciding whether (or how) to change it."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "symbol_name": {
+                    "type": "string",
+                    "description": "Function or method name. Qualify as "
+                                   "'Class::method' when the bare name is "
+                                   "ambiguous.",
+                },
+                "question": {
+                    "type": "string",
+                    "description": "What to ask about it. Omit for a "
+                                   "general description — purpose, inputs, "
+                                   "outputs, side effects.",
+                },
+                "allow_secrets": {"type": "boolean"},
+            },
+            "required": ["file_path", "symbol_name"],
+        },
+    },
+    {
+        "name": "summarise_file",
+        "description": (
+            "Read-only: ask what a whole file does, without loading it into "
+            "your own context. Useful before deciding a file is even worth "
+            "reading further, or as a first pass over an unfamiliar part of "
+            "a codebase. Same shape as describe_symbol at file scope."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "question": {
+                    "type": "string",
+                    "description": "What to ask about it. Omit for a "
+                                   "general summary — purpose, main symbols, "
+                                   "how it fits the codebase.",
+                },
+                "allow_secrets": {"type": "boolean"},
+            },
+            "required": ["file_path"],
+        },
+    },
+    {
+        "name": "summarise_files",
+        "description": (
+            "Read-only: summarise_file, fanned out across MANY files in "
+            "parallel. Costs zero adapter calls per file in every language "
+            "— summarise_file reads bytes and sends them, nothing is "
+            "parsed — so this is the cheap way to get a first pass over an "
+            "unfamiliar part of a codebase without a per-file round trip. "
+            "For a single file, use summarise_file instead."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_paths": {"type": "array", "items": {"type": "string"}},
+                "question": {
+                    "type": "string",
+                    "description": "Applied to every file. Omit for a "
+                                   "general summary of each.",
+                },
+                "max_parallel": {"type": "integer",
+                                 "description": "Concurrent worker calls, "
+                                                "default 6."},
+                "allow_secrets": {"type": "boolean"},
+            },
+            "required": ["file_paths"],
+        },
+    },
+    {
+        "name": "classify_symbols",
+        "description": (
+            "Read-only: filter or classify every symbol in a file by one "
+            "yes/no question — 'which of these methods touch the database?' "
+            "Symbols are enumerated for free (the language's own parser, no "
+            "API cost); the worker judges each one in parallel and only a "
+            "list of matching names comes back. Restrict to specific names "
+            "with symbol_names, or omit it to classify every function and "
+            "method in the file."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "question": {
+                    "type": "string",
+                    "description": "A yes/no question, answered separately "
+                                   "for each symbol — e.g. 'does this touch "
+                                   "the database?'",
+                },
+                "symbol_names": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "Restrict to these symbols. Omit to "
+                                   "classify every function/method in the "
+                                   "file — classes and interfaces are "
+                                   "skipped by default since the question "
+                                   "usually means their members.",
+                },
+                "max_parallel": {"type": "integer",
+                                 "description": "Concurrent worker calls, "
+                                                "default 6."},
+                "allow_secrets": {"type": "boolean"},
+            },
+            "required": ["file_path", "question"],
         },
     },
     {
@@ -185,6 +346,14 @@ TOOLS = [
                                                "whole class back."},
                 "context": {"type": "array", "items": {"type": "string"}},
                 "allow_secrets": {"type": "boolean"},
+                "verify": {
+                    "type": "string",
+                    "description": "Optional shell command run after the "
+                                   "insertion lands, cwd the repo root. "
+                                   "Non-zero exit reverts it and returns "
+                                   "the command's output instead of "
+                                   "reporting success.",
+                },
             },
             "required": ["file_path", "anchor", "position", "instruction"],
         },
@@ -212,6 +381,14 @@ TOOLS = [
                                                "'output only the case block'."},
                 "context": {"type": "array", "items": {"type": "string"}},
                 "allow_secrets": {"type": "boolean"},
+                "verify": {
+                    "type": "string",
+                    "description": "Optional shell command run after the "
+                                   "insertion lands, cwd the repo root. "
+                                   "Non-zero exit reverts it and returns "
+                                   "the command's output instead of "
+                                   "reporting success.",
+                },
             },
             "required": ["file_path", "after_case", "instruction"],
         },
@@ -338,10 +515,20 @@ TOOLS = [
     {
         "name": "revert_patch",
         "description": "Undo one patch by id, restoring the file from the "
-                       "blob saved in git's object store before it was applied.",
+                       "blob saved in git's object store before it was applied. "
+                       "Refused if the file has changed since the patch "
+                       "(later patches or hand edits would be lost) unless "
+                       "force is true. Accepts the 8-character id shown "
+                       "after a write.",
         "inputSchema": {
             "type": "object",
-            "properties": {"patch_id": {"type": "string"}},
+            "properties": {
+                "patch_id": {"type": "string"},
+                "force": {"type": "boolean",
+                          "description": "Revert even though the file "
+                                         "changed after the patch. "
+                                         "Default false."},
+            },
             "required": ["patch_id"],
         },
     },
@@ -351,6 +538,39 @@ TOOLS = [
             "Undo every patch applied in this session, newest first. Use when "
             "a batch has gone wrong partway: you rarely want to undo one "
             "patch out of twenty, you want to undo the batch."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "status",
+        "description": (
+            "Read-only: how many calls this server has made, tokens spent, "
+            "estimated orchestrator-context tokens saved, gate rejections by "
+            "type, budget remaining, and how long this connection has been "
+            "up. Reads the operational log — nothing is sent to the worker, "
+            "nothing new is recorded. Call this any time to see what the "
+            "session (or the whole log) has actually cost and saved so far."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_only": {
+                    "type": "boolean",
+                    "description": "Report only this connection's own "
+                                   "session, skipping the whole-log summary. "
+                                   "Default false — shows both.",
+                },
+            },
+        },
+    },
+    {
+        "name": "central_status",
+        "description": (
+            "Read-only: the central collector's usage summary across every "
+            "project and machine that ships to it (calls, pass and revert "
+            "counts, tokens, which API served them, last seen). Usage numbers "
+            "only, never code. Says so plainly when central is not configured "
+            "or the collector cannot be reached."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -400,7 +620,7 @@ class Server:
             return self._ok(rid, {
                 "protocolVersion": agreed,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "mcp-bifrost", "version": "0.1.8"},
+                "serverInfo": {"name": "mcp-bifrost", "version": __version__},
             })
 
         if method == "tools/list":
@@ -421,7 +641,7 @@ class Server:
             if name == "fix_symbols":
                 out = self.engine.fix_symbols(
                     args["targets"], args.get("instruction"),
-                    int(args.get("max_parallel", 6)))
+                    int(args.get("max_parallel", 6)), args.get("verify"))
             elif name == "fix_symbol":
                 out = self.engine.fix_symbol(
                     args["file_path"], args["symbol_name"],
@@ -433,17 +653,40 @@ class Server:
                     args["file_path"], int(args["start_line"]),
                     int(args["end_line"]), args["instruction"],
                     args.get("context"),
+                    bool(args.get("allow_secrets", False)),
+                    args.get("verify"))
+            elif name == "describe_symbol":
+                out = self.engine.describe_symbol(
+                    args["file_path"], args["symbol_name"],
+                    args.get("question"),
+                    bool(args.get("allow_secrets", False)))
+            elif name == "summarise_file":
+                out = self.engine.summarise_file(
+                    args["file_path"], args.get("question"),
+                    bool(args.get("allow_secrets", False)))
+            elif name == "summarise_files":
+                out = self.engine.summarise_files(
+                    args["file_paths"], args.get("question"),
+                    int(args.get("max_parallel", 6)),
+                    bool(args.get("allow_secrets", False)))
+            elif name == "classify_symbols":
+                out = self.engine.classify_symbols(
+                    args["file_path"], args["question"],
+                    args.get("symbol_names"),
+                    int(args.get("max_parallel", 6)),
                     bool(args.get("allow_secrets", False)))
             elif name == "insert_symbol":
                 out = self.engine.insert_symbol(
                     args["file_path"], args["anchor"], args["position"],
                     args["instruction"], args.get("context"),
-                    bool(args.get("allow_secrets", False)))
+                    bool(args.get("allow_secrets", False)),
+                    args.get("verify"))
             elif name == "insert_case":
                 out = self.engine.insert_case(
                     args["file_path"], args["after_case"], args["instruction"],
                     args.get("context"),
-                    bool(args.get("allow_secrets", False)))
+                    bool(args.get("allow_secrets", False)),
+                    args.get("verify"))
             elif name == "create_file":
                 out = self.engine.create_file(
                     args["file_path"], args["instruction"],
@@ -463,9 +706,15 @@ class Server:
                     bool(args.get("pull_request", False)), args.get("base"),
                     bool(args.get("draft", True)))
             elif name == "revert_patch":
-                out = self.engine.revert_patch(args["patch_id"])
+                out = self.engine.revert_patch(
+                    args["patch_id"], force=bool(args.get("force", False)))
             elif name == "revert_session":
                 out = self.engine.revert_session()
+            elif name == "status":
+                out = self.engine.status(bool(args.get("session_only", False)))
+            elif name == "central_status":
+                text, ok = centralview.central_status()
+                return self._content(text, not ok)
             else:
                 return self._content(f"ERROR unknown tool: {name}", True)
         except KeyError as e:
@@ -473,7 +722,15 @@ class Server:
         except Exception as e:  # noqa: BLE001 - never take the server down
             return self._content(f"ERROR {type(e).__name__}: {e}", True)
 
-        text = out.render()
+        # the worker is a WorkerPool only when one was configured and a plain
+        # worker or a test double otherwise, so the notice is fetched
+        # defensively: describing what served a call is diagnostic, never
+        # load-bearing. The engine itself is fetched the same way because the
+        # test doubles that drive this method carry no worker at all.
+        notice = getattr(getattr(self.engine, "worker", None), "notice", None)
+        pool_notice = notice() or "" if callable(notice) else ""
+        banner = "" if name in _NO_WORKER_TOOLS else (warning_banner() or "")
+        text = banner + pool_notice + out.render()
         if out.ok and out.patch_id:
             text += f" [{out.patch_id[:8]}]"
         return self._content(text, not out.ok)
@@ -512,8 +769,95 @@ class Server:
         stdout.flush()
 
 
+def _flag(name: str, default: bool = False) -> bool:
+    """Read an on/off switch from the environment.
+
+    The server is started by an MCP client from a .mcp.json entry, so there is
+    no argv to put a flag on -- `env` is the one field every client's server
+    config already has. Unrecognised values warn rather than guess: both
+    switches this backs fail silently OFF, so a typo like
+    BIFROST_SEMANTIC_REVIEW=ture would leave someone believing a gate is armed
+    that is not, which is the worst failure this function can have. The warning
+    goes to stderr, not stdout, because stdout is the JSON-RPC channel and a
+    stray line there desynchronises the stream.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value not in ("0", "false", "no", "off", ""):
+        print(f"mcp-bifrost: ignoring unrecognised value for {name}: "
+              f"{raw!r} (expected true/false)", file=sys.stderr)
+    return False
+
+
+def _limit(name: str, default: int) -> int:
+    """Read a spending ceiling from the environment.
+
+    **Zero means no limit** (see `budget.Budget.check`), which is the whole
+    reason this exists: the ceiling is per-Engine and deliberately not
+    persisted, so a long-lived server that trips it can only be freed by a
+    restart. Being able to write `BIFROST_MAX_TOKENS=0` in the same `env`
+    block of `.mcp.json` that already carries `BIFROST_DB` turns that from a
+    code change into a configuration change.
+
+    A negative value is clamped to 0 rather than rejected: "less than none"
+    has no sensible reading, and refusing to start over it would be a worse
+    outcome than doing the obvious thing.
+
+    Unparseable values warn and fall back to the default rather than
+    guessing, for the same reason `_flag` does — but note the failure
+    direction is the opposite one. A typo'd gate switch silently disarms a
+    check; a typo'd limit silently restores a ceiling someone meant to
+    remove, which costs an interruption rather than a corrupted file. The
+    warning goes to stderr because stdout is the JSON-RPC channel.
+    """
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        print(f"mcp-bifrost: ignoring unrecognised value for {name}: "
+              f"{raw!r} (expected an integer; 0 means no limit)",
+              file=sys.stderr)
+        return default
+    return max(0, value)
+
+
+def _project_root() -> Path:
+    """
+    The tree this server may read and write: `BIFROST_ROOT` if set, else the
+    git repository containing the working directory (the one rollback already
+    requires), else the working directory itself. Every tool path is confined
+    to it; see Engine._scoped.
+    """
+    return _config.project_root()
+
+
+_HELP = """\
+mcp-bifrost - an MCP server that hands mechanical code edits to a cheap model
+and only writes the result after it passes its checks.
+
+Set up, once per project:
+  claude mcp add bifrost -- mcp-bifrost        register it with Claude Code
+  echo "DEEPSEEK_API_KEY=sk-..." > .bifrost.env && chmod 600 .bifrost.env
+                                               (or BIFROST_WORKER_BASE_URL for a local model)
+  mcp-bifrost init-hook [--global]             remind Claude to use the tools
+
+See what it did:  mcp-bifrost-status
+Workers:          mcp-bifrost-worker -h
+Training data:    vor -h   (optional, off by default)
+"""
+
+
 def main() -> int:
     argv = sys.argv[1:]
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print(_HELP, end="")
+        return 0
     if argv and argv[0] == "hook-guard":
         from .hooks import hook_guard
         return hook_guard()
@@ -522,14 +866,65 @@ def main() -> int:
         return init_hook_main(argv[1:])
 
     try:
-        worker = DeepSeekWorker()
-    except RuntimeError as e:
+        from .entities import resolve, WorkerPool, ROLES
+        config = resolve()
+        worker = WorkerPool(config)
+    except (RuntimeError, ValueError) as e:
         print(f"mcp-bifrost: {e}", file=sys.stderr)
         return 2
-    engine = Engine(worker, DB_PATH)
+    # stderr because stdout is the JSON-RPC channel (same reason as _flag above);
+    # printed unconditionally because which model is about to write code is the
+    # one fact a silent default should never hide.
+    source = config.source if config.source is not None else "environment"
+    # Python 3.11: avoid nested same-type quotes in f-strings (PEP 701 is 3.12+).
+    orders = ", ".join(
+        f"{role}={role_text}"
+        for role in ROLES
+        for role_text in [
+            " → ".join(e.name for e in config.order_for(role)) or "none"
+        ]
+    )
+    print(f"mcp-bifrost: configured from {source}; {orders}", file=sys.stderr)
+    # Heimdall's optional second pass. `required` without the binary is a
+    # refusal to start, not a warning: someone asked for a gate that would
+    # silently not exist.
+    try:
+        gitleaks, gitleaks_off = heimdall.Gitleaks.resolve(
+            os.environ.get("BIFROST_GITLEAKS"), _project_root())
+    except (RuntimeError, ValueError) as e:
+        print(f"mcp-bifrost: {e}", file=sys.stderr)
+        return 2
+    print("mcp-bifrost: secret scanning: "
+          + heimdall.describe_passes(gitleaks, gitleaks_off), file=sys.stderr)
+    engine = Engine(
+        worker, DB_PATH,
+        budget=Budget(max_calls=_limit("BIFROST_MAX_CALLS", 200),
+                      max_tokens=_limit("BIFROST_MAX_TOKENS", 400_000)),
+        semantic_review=_flag("BIFROST_SEMANTIC_REVIEW"),
+        substance_gate=_flag("BIFROST_SUBSTANCE_GATE"),
+        callee_gate=_flag("BIFROST_CALLEE_GATE"),
+        root=_project_root(),
+        gitleaks=gitleaks,
+        gitleaks_off=gitleaks_off,
+    )
+    # The pool must exist to be handed to the Engine, and the log only exists
+    # once the Engine has been built, so this is a deliberate second step rather
+    # than a constructor argument. Leaving it unset is harmless — probing still
+    # works, it simply goes unrecorded.
+    worker.recorder = engine.log
+    root = _project_root()
+    _vor.set_project_root(root)
+    cfg = _config.load()
+    if cfg.error:
+        print(f"mcp-bifrost: Vör is off: {cfg.error}", file=sys.stderr)
+    # Shipping to the central store happens on a thread of its own, off the
+    # write path: a collector that is down or slow costs the tools nothing.
+    background = _sync.start_background(root, Path(engine.log.db_path).resolve())
     try:
         Server(engine).serve()
     finally:
+        if background is not None:
+            background.stop()
         engine.close()
     return 0
 

@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from . import Case, ExtractionError, Symbol
+from . import Case, ExtractionError, Symbol, find_in
 
 EXTRACTOR = Path(__file__).parent / "extract.php"
 
@@ -113,20 +113,7 @@ class PhpAdapter:
         would patch the wrong body and every gate downstream would pass,
         because the result is perfectly valid code in the wrong place.
         """
-        syms = self.symbols(path)
-        matches = [s for s in syms if s.fqn == name] or \
-                  [s for s in syms if s.name == name]
-        if not matches:
-            raise ExtractionError(
-                f"{path}: no symbol named {name!r}. "
-                f"Known: {', '.join(sorted(s.fqn for s in syms)[:20])}"
-            )
-        if len(matches) > 1:
-            raise ExtractionError(
-                f"{path}: {name!r} is ambiguous, qualify it: "
-                f"{', '.join(m.fqn for m in matches)}"
-            )
-        return matches[0]
+        return find_in(self.symbols(path), name, path)
 
     def cases(self, path: Path) -> list[Case]:
         """Every `switch` branch in the file, in source order."""

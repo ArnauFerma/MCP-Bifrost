@@ -29,12 +29,32 @@ from mcp_bifrost.server import main  # noqa: E402
 
 class HookGuardOutputTests(unittest.TestCase):
 
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+
+    def _payload(self, tool="Edit"):
+        return {"tool_name": tool, "tool_input": {"file_path": str(self.dir / "notes.txt")}}
+
     def test_shape(self):
-        out = hook_guard_output()
+        (self.dir / ".mcp.json").write_text(json.dumps({"mcpServers": {"bifrost": {"command": "python3"}}}))
+        out = hook_guard_output(self._payload())
         self.assertEqual(out["hookSpecificOutput"]["hookEventName"],
                          "PreToolUse")
         self.assertIn("mcp__bifrost__",
                       out["hookSpecificOutput"]["additionalContext"])
+
+    def test_no_reminder_outside_a_bifrost_project(self):
+        """The hook is global; the reminder names tools that do not exist in a project that never registered this server."""
+        for tool in ("Edit", "Write"):
+            out = hook_guard_output(self._payload(tool))
+            self.assertNotIn("additionalContext", out["hookSpecificOutput"])
+            self.assertNotIn("permissionDecision", out["hookSpecificOutput"])
+
+    def test_no_reminder_with_no_payload(self):
+        out = hook_guard_output()
+        self.assertNotIn("additionalContext", out["hookSpecificOutput"])
 
 
 class HookGuardDenyTests(unittest.TestCase):
@@ -53,7 +73,30 @@ class HookGuardDenyTests(unittest.TestCase):
     def _write_payload(self, file_path) -> dict:
         return {"tool_name": "Write", "tool_input": {"file_path": str(file_path)}}
 
+    def _register_bifrost(self):
+        (self.dir / ".mcp.json").write_text(json.dumps({"mcpServers": {"bifrost": {"command": "python3"}}}))
+
+    def test_never_denies_a_new_file_in_a_project_that_does_not_register_bifrost(self):
+        """C3: the hook is installed globally, and with no .mcp.json registering this server there is no override either, so the gate must not fire at all."""
+        for name in ("alpha.py", "beta.py", "gamma.py"):
+            (self.dir / name).write_text("# fixture\n")
+        target = self.dir / "delta.py"
+
+        out = hook_guard_output(self._write_payload(target))
+
+        self.assertNotIn("permissionDecision", out["hookSpecificOutput"])
+
+    def test_ignores_an_mcp_json_that_registers_other_servers_only(self):
+        (self.dir / ".mcp.json").write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}))
+        for name in ("alpha.py", "beta.py", "gamma.py"):
+            (self.dir / name).write_text("# fixture\n")
+
+        out = hook_guard_output(self._write_payload(self.dir / "delta.py"))
+
+        self.assertNotIn("permissionDecision", out["hookSpecificOutput"])
+
     def test_denies_a_new_file_matching_an_established_pattern(self):
+        self._register_bifrost()
         for name in ("alpha.py", "beta.py", "gamma.py"):
             (self.dir / name).write_text("# fixture\n")
         target = self.dir / "delta.py"
@@ -66,6 +109,7 @@ class HookGuardDenyTests(unittest.TestCase):
         self.assertIn("delta.py", spec["permissionDecisionReason"])
 
     def test_names_the_most_similarly_named_sibling_as_model_from(self):
+        self._register_bifrost()
         (self.dir / "widget_alpha.py").write_text("# fixture\n")
         (self.dir / "widget_beta.py").write_text("# fixture\n")
         (self.dir / "totally_unrelated.py").write_text("# fixture\n")
@@ -77,7 +121,24 @@ class HookGuardDenyTests(unittest.TestCase):
         self.assertIn("widget_", reason)
         self.assertNotIn("totally_unrelated.py", reason)
 
+    def test_override_is_also_consumed_by_the_sibling_gate(self):
+        """The sibling gate's own override check — the mechanism the module's docstring always claimed both triggers had, closing the gap where the marker was only ever wired into the adapted-file-edit trigger."""
+        (self.dir / ".mcp.json").write_text(json.dumps({"mcpServers": {"bifrost": {"command": "python3"}}}))
+        (self.dir / "alpha.py").write_text("# fixture\n")
+        (self.dir / "beta.py").write_text("# fixture\n")
+        (self.dir / "gamma.py").write_text("# fixture\n")
+        marker_dir = self.dir / ".bifrost"
+        marker_dir.mkdir()
+        marker = marker_dir / "hook-override"
+        marker.touch()
+        target = self.dir / "delta.py"
+
+        self.assertIsNone(hook_guard_output(self._write_payload(target))["hookSpecificOutput"].get("permissionDecision"))
+        self.assertFalse(marker.exists())
+        self.assertEqual(hook_guard_output(self._write_payload(target))["hookSpecificOutput"].get("permissionDecision"), "deny")
+
     def test_stays_advisory_below_the_sibling_threshold(self):
+        self._register_bifrost()
         (self.dir / "alpha.py").write_text("# fixture\n")
         (self.dir / "beta.py").write_text("# fixture\n")  # only 2, need 3
         target = self.dir / "gamma.py"
@@ -166,7 +227,7 @@ class AdaptedFileDenyTests(unittest.TestCase):
             self.assertIsNone(self._decision(self._edit(other_root / "calc.php")))
 
     def test_only_adapted_extensions(self):
-        js = self.root / "src" / "app.js"
+        js = self.root / "src" / "app.rb"
         js.write_text("// fixture\n")
         self.assertIsNone(self._decision(self._edit(js)))
 
@@ -176,6 +237,34 @@ class AdaptedFileDenyTests(unittest.TestCase):
 
     def test_resolves_a_relative_path_against_cwd(self):
         payload = self._edit("calc.php", cwd=str(self.root / "src"))
+        self.assertEqual(self._decision(payload), "deny")
+
+    def test_resolves_a_relative_path_with_no_cwd_in_the_payload(self):
+        old_cwd = os.getcwd()
+        self.addCleanup(os.chdir, old_cwd)
+        os.chdir(self.root / "src")
+        payload = {"tool_name": "Edit", "tool_input": {"file_path": "calc.php"}}
+        self.assertEqual(self._decision(payload), "deny")
+
+    def test_an_empty_cwd_is_treated_as_absent(self):
+        old_cwd = os.getcwd()
+        self.addCleanup(os.chdir, old_cwd)
+        os.chdir(self.root / "src")
+        payload = {"tool_name": "Edit", "tool_input": {"file_path": "calc.php"}, "cwd": ""}
+        self.assertEqual(self._decision(payload), "deny")
+
+    def test_the_payloads_cwd_wins_over_the_hook_processs_own(self):
+        old_cwd = os.getcwd()
+        self.addCleanup(os.chdir, old_cwd)
+        os.chdir(Path(self._tmp.name).parent)
+        payload = {"tool_name": "Edit", "tool_input": {"file_path": "calc.php"}, "cwd": str(self.root / "src")}
+        self.assertEqual(self._decision(payload), "deny")
+
+    def test_a_relative_path_below_the_cwd_still_finds_the_project_root(self):
+        old_cwd = os.getcwd()
+        self.addCleanup(os.chdir, old_cwd)
+        os.chdir(self.root)
+        payload = {"tool_name": "Edit", "tool_input": {"file_path": "src/calc.php"}}
         self.assertEqual(self._decision(payload), "deny")
 
     def test_override_is_consumed_by_one_edit(self):
@@ -191,6 +280,134 @@ class AdaptedFileDenyTests(unittest.TestCase):
         payload = {"tool_name": "Write", "tool_input": {"file_path": str(self.src)}}
         self.assertEqual(self._decision(payload), "deny")
 
+    def _js(self, relative, content="// fixture\nfunction foo() { return 1; }\n"):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def test_node_modules_js_is_not_denied(self):
+        path = self._js("node_modules/pkg/index.js")
+        self.assertIsNone(self._decision(self._edit(path)))
+
+    def test_dist_js_is_not_denied(self):
+        path = self._js("dist/bundle.js")
+        self.assertIsNone(self._decision(self._edit(path)))
+
+    def test_build_js_is_not_denied(self):
+        path = self._js("build/output.js")
+        self.assertIsNone(self._decision(self._edit(path)))
+
+    def test_vendor_js_is_not_denied(self):
+        path = self._js("vendor/lib.js")
+        self.assertIsNone(self._decision(self._edit(path)))
+
+    def test_min_js_is_not_denied(self):
+        path = self._js("src/app.min.js")
+        self.assertIsNone(self._decision(self._edit(path)))
+
+    def test_minified_shaped_content_is_not_denied(self):
+        path = self._js("src/bundle.js", content="var x=1;" * 50)
+        self.assertIsNone(self._decision(self._edit(path)))
+
+    def test_an_ordinary_first_party_module_is_still_denied(self):
+        path = self._js("src/widget.js")
+        self.assertEqual(self._decision(self._edit(path)), "deny")
+
+
+class ConsentGuardTests(unittest.TestCase):
+    """Agents may not write the Vör consent file or run the consent commands."""
+
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+
+    def _spec(self, tool, **tool_input):
+        return hook_guard_output(
+            {"tool_name": tool, "tool_input": tool_input})["hookSpecificOutput"]
+
+    def _denied(self, spec) -> bool:
+        return spec.get("permissionDecision") == "deny"
+
+    def test_every_edit_tool_is_denied_on_the_consent_file_anywhere(self):
+        target = str(self.dir / ".bifrost" / "vor-consent.json")  # no .mcp.json here
+        for tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+            key = "notebook_path" if tool == "NotebookEdit" else "file_path"
+            spec = self._spec(tool, **{key: target})
+            self.assertTrue(self._denied(spec), tool)
+            self.assertIn("vor on", spec["permissionDecisionReason"])
+
+    def test_the_one_shot_override_neither_lets_it_through_nor_is_consumed(self):
+        (self.dir / ".mcp.json").write_text(json.dumps({"mcpServers": {"bifrost": {}}}))
+        marker = self.dir / ".bifrost" / "hook-override"
+        marker.parent.mkdir()
+        marker.write_text("")
+        spec = self._spec("Write", file_path=str(self.dir / ".bifrost" / "vor-consent.json"))
+        self.assertTrue(self._denied(spec))
+        self.assertTrue(marker.exists())
+
+    def test_other_files_in_bifrost_dir_are_not_denied_by_this_rule(self):
+        spec = self._spec("Write", file_path=str(self.dir / ".bifrost" / "vor.db.txt"))
+        self.assertFalse(self._denied(spec))
+
+    def test_bash_denied_commands(self):
+        for cmd in ("vor on", "vor enable", "vor forget", "vor forget --yes",
+                    "cd x && vor on", "mcp-bifrost-vor enable", "mcp-bifrost-vor on",
+                    "mcp-bifrost-vor forget", "echo {} > .bifrost/vor-consent.json",
+                    "cat ~/p/.bifrost/vor-consent.json", "rm vor-consent.json"):
+            spec = self._spec("Bash", command=cmd)
+            self.assertTrue(self._denied(spec), cmd)
+            self.assertIn("terminal", spec["permissionDecisionReason"])
+
+    def test_bash_allowed_commands_and_no_reminder(self):
+        (self.dir / ".mcp.json").write_text(json.dumps({"mcpServers": {"bifrost": {}}}))
+        for cmd in ("vor", "vor off", "vor export", "vor -h", "vor status",
+                    "python3 -m unittest tests/test_vorcli.py", "grep vor README.md",
+                    "ls", "pytest tests/test_vor_consent.py", "git log --oneline"):
+            out = hook_guard_output({"tool_name": "Bash", "cwd": str(self.dir),
+                                     "tool_input": {"command": cmd}})
+            self.assertEqual(out, {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}, cmd)
+
+    def test_bash_override_does_not_apply(self):
+        (self.dir / ".mcp.json").write_text(json.dumps({"mcpServers": {"bifrost": {}}}))
+        marker = self.dir / ".bifrost" / "hook-override"
+        marker.parent.mkdir()
+        marker.write_text("")
+        spec = self._spec("Bash", command="vor forget")
+        self.assertTrue(self._denied(spec))
+        self.assertTrue(marker.exists())
+
+
+class InitHookBashTests(unittest.TestCase):
+
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = Path(self._tmp.name) / ".claude" / "settings.json"
+
+    def test_adds_a_bash_entry_running_the_same_command(self):
+        init_hook(self.path)
+        data = json.loads(self.path.read_text())
+        blocks = [b for b in data["hooks"]["PreToolUse"]
+                  if "Bash" in b["matcher"].split("|")
+                  and any(h["command"] == MARKER for h in b["hooks"])]
+        self.assertEqual(len(blocks), 1)
+
+    def test_bash_entry_is_idempotent_and_keeps_existing_bash_hooks(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(json.dumps({"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "graphify hook-guard"}]}]}}))
+        init_hook(self.path)
+        init_hook(self.path)
+        pre = json.loads(self.path.read_text())["hooks"]["PreToolUse"]
+        bash = [h["command"] for b in pre if "Bash" in b["matcher"].split("|")
+                for h in b["hooks"]]
+        self.assertIn("graphify hook-guard", bash)
+        self.assertEqual(bash.count(MARKER), 1)
+        self.assertEqual(sum(h["command"] == MARKER for b in pre for h in b["hooks"]), 3)
+        self.assertTrue(any(b["matcher"] == "MultiEdit|NotebookEdit" for b in pre))
+
 
 class AdaptedExtensionsSyncTests(unittest.TestCase):
     """
@@ -198,10 +415,7 @@ class AdaptedExtensionsSyncTests(unittest.TestCase):
     """
 
     def test_matches_the_adapter_registry(self):
-        try:
-            import mcp_bifrost.engine
-        except ImportError:
-            self.skipTest("mcp_bifrost.engine unavailable")
+        import mcp_bifrost.engine
         from mcp_bifrost.hooks import ADAPTED_EXTENSIONS
         registered = set()
         for adapter in mcp_bifrost.engine.ADAPTERS.values():
@@ -310,6 +524,7 @@ class MainDispatchTests(unittest.TestCase):
         _read_payload() -> hook_guard_output(), not just the pure function."""
         with TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
+            (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {"bifrost": {"command": "python3"}}}))
             for name in ("alpha.py", "beta.py", "gamma.py"):
                 (tmp_path / name).write_text("# fixture\n")
             target = tmp_path / "delta.py"

@@ -46,11 +46,16 @@ POSITIVE_SAMPLES: dict[str, bytes] = {
     "slack-token": b'$t = "xoxb-1234567890-abcdefghijklmnop";',
     "github-token": b'$t = "gh' + b"p_" + b"a" * 36 + b'";',
     "stripe-key": b'$t = "sk_live_' + b"a" * 16 + b'";',
+    "twilio-api-key": b'$t = "SK' + b"0123456789abcdef" * 2 + b'";',
+    "gitlab-token": b'$t = "glp' + b"at-" + b"a" * 20 + b'";',
+    "digitalocean-token": b'$t = "dop_' + b"v1_" + b"0a" * 32 + b'";',
+    "shopify-token": b'$t = "shp' + b"at_" + b"0a" * 16 + b'";',
     "openai-style-key": b'$t = "sk-' + b"a" * 32 + b'";',
     "jwt": b"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature",
     "bearer-token": b"Authorization: Bearer " + b"a" * 20,
     "connection-string": b"postgres://dbuser:hunter2xyzzy@dbhost:5432/prod",
     "credential-literal": b'$password = "hunter2xyzzy";',
+    "aws-secret-key": b"AWS_SECRET_ACCESS_KEY=" + b"wJalrXUtnFEMIK7MDENGbPxRfiCYq3Zt9LmNpQr2",
 }
 
 
@@ -232,6 +237,11 @@ class InnocentSuppressionTest(unittest.TestCase):
         )
         findings = heimdall.scan(b"$secret = 'hunter2xyzzy';", entropy=False)
         self.assertTrue(findings)
+
+    def test_a_backtick_delimited_secret_is_flagged(self):
+        # credential-literal's quote class used to require a single or double quote, so a JavaScript template literal (backtick-delimited string) carrying a fake test secret was invisible to it entirely.
+        findings = heimdall.scan(b"const apiKey = `sk_live_abcdefgh1234`;", entropy=False)
+        self.assertTrue(findings, "a backtick-delimited credential was not flagged")
 
     def test_placeholder_word_cannot_hide_a_high_confidence_secret(self):
         """

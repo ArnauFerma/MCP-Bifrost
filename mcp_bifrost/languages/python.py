@@ -23,7 +23,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from . import ExtractionError, Symbol
+from . import ExtractionError, Symbol, find_in
 
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
@@ -131,20 +131,7 @@ class PythonAdapter:
         )
 
     def find(self, path: Path, name: str) -> Symbol:
-        syms = self.symbols(path)
-        matches = [s for s in syms if s.fqn == name] or \
-                  [s for s in syms if s.name == name]
-        if not matches:
-            raise ExtractionError(
-                f"{path}: no symbol named {name!r}. "
-                f"Known: {', '.join(sorted(s.fqn for s in syms)[:20])}"
-            )
-        if len(matches) > 1:
-            raise ExtractionError(
-                f"{path}: {name!r} is ambiguous, qualify it: "
-                f"{', '.join(m.fqn for m in matches)}"
-            )
-        return matches[0]
+        return find_in(self.symbols(path), name, path)
 
     # ------------------------------------------------------------ validation
 

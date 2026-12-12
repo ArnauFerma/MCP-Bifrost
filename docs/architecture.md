@@ -36,9 +36,9 @@ generation and a corrupted file.
 | Topic | Decision |
 |---|---|
 | Worker | **DeepSeek**, validated by measurement (see [calibration](calibration.md)) |
-| Languages | **PHP first.** Python designed for, implemented later |
-| Extraction | **`token_get_all()`**, PHP's official tokenizer — not tree-sitter |
-| Validation | native per language: `php -l`, `ast.parse()` |
+| Languages | **PHP first.** Python, JavaScript and Java designed for, implemented later; Java's adapter is built and tested but not yet calibrated against a real worker |
+| Extraction | **`token_get_all()`**, PHP's official tokenizer — not tree-sitter. Python: `ast`. JavaScript: vendored Acorn. Java: `com.sun.source.*` (§12) |
+| Validation | native per language: `php -l`, `ast.parse()`, `node --check`, `JavacTask.parse()` |
 | Rollback | **git object store** |
 | Operational log | SQLite, permanent |
 | Efficacy log | JSONL, **derived** from SQLite, temporary |
@@ -166,6 +166,24 @@ This attacks the real risk: code that compiles but has lost logic from
 *inside* the method. Calibration did not see it occur (3/3 additive tasks
 lost nothing), which is why it drops in priority — but nine cases of 5–28
 lines do not rule it out, and the risk grows with block size.
+
+### Gate 3, semantic — the worker-judged alternative
+
+A regex cannot tell a dropped `if` branch from a refactor; that is the whole
+reason gate 3 above stays a coarse, off-by-default heuristic. Since 0.1.9,
+`Engine(semantic_review=True)` asks the actual question instead: a second,
+independent worker call, given only `before`, `after` and the instruction —
+never the first call's reasoning — judges whether anything was lost that the
+instruction did not ask to remove (`gates.check_semantic_review`,
+`worker.py`'s `REVIEW_SYSTEM_PROMPT`). The installed server has no
+constructor to pass that argument to; set `BIFROST_SEMANTIC_REVIEW=1` in its
+`.mcp.json` `env` block instead (`server.py`'s `_flag()`).
+
+It fails closed rather than open: a broken review call rejects the write,
+the opposite of the byte-substance gate's posture, because "nothing reaches
+disk until a gate that can fail says so" means a call that returned no
+verdict is not evidence of anything, least of all a pass. It costs a whole
+extra worker call per write, which is why it is opt-in the same as gate 3.
 
 ### Removed — the perimeter gate
 
@@ -383,10 +401,51 @@ gate to blocking outright.
 **The vault never prints.** Its `__repr__` is overridden, because a Vault
 surfacing in a traceback or a debug line would undo the entire gate.
 
-**Coverage:** vendor formats (AWS, Google, Slack, GitHub, Stripe, JWT, PEM
-private keys), connection strings carrying passwords, credential-shaped
-assignments to string literals, and a Shannon-entropy check for secrets with
-no recognisable shape. A pattern list is a floor, not a ceiling.
+**Coverage:** vendor formats (AWS, Google, Slack, GitHub, GitLab, Stripe,
+Twilio, DigitalOcean, Shopify, `sk-` keys, JWT, PEM private keys), connection
+strings carrying passwords, credential-shaped assignments to string literals,
+and a Shannon-entropy check for secrets with no recognisable shape. A pattern
+list is a floor, not a ceiling.
+
+### Second pass: gitleaks (optional)
+
+A list kept by hand stays short. [gitleaks](https://github.com/gitleaks/gitleaks)
+ships ~200 vendor rules kept by someone else, so when it is installed it runs
+as a second pass. Measured side by side (2026-12-12), the two were
+complementary rather than redundant:
+
+| Caught only by | Shapes |
+|---|---|
+| gitleaks | Twilio, GitLab, DigitalOcean, Shopify (since added to Heimdall); Postman, Slack app tokens (`xapp-`), and the rest of its list |
+| Heimdall | connection strings with a password, `sk-proj-` keys, credential-shaped assignments |
+
+How it is wired, and why:
+
+- **After Heimdall's redaction, over the exact text that would be sent**
+  (code, context and instruction). Heimdall's placeholders do not trip it
+  (tested). It is skipped when Heimdall already blocks: the send is refused
+  either way.
+- **It only blocks.** Its findings are reported as `gitleaks:<rule>` on a
+  line, through the same `heimdall` gate and the same `allow_secrets`
+  override. It never redacts: a substitution guessed from someone else's
+  report is how a placeholder ends up where a credential belongs.
+- **Rule 2 holds.** It runs with `--redact`, the text goes in on stdin
+  (nothing touches the disk), and only `RuleID` and `StartLine` are read
+  from its report.
+- **Fail closed.** A crash, a timeout or a report this cannot read becomes a
+  `gitleaks-error` finding, which blocks.
+- **Checked, not assumed.** Before use, the binary must answer
+  `gitleaks stdin --help`. Ubuntu's packaged 8.16 predates that command
+  (added in 8.19) and exits 1 with an empty report on every call; trusted,
+  fail-closed would turn it into a server that refuses every send.
+- **One invocation per send.** It costs ~0.7s, almost all start-up; in a
+  `fix_symbols` batch the per-symbol passes run in the batch's parallel
+  fan-out.
+
+`BIFROST_GITLEAKS` chooses: `auto` (default — on if a usable gitleaks is on
+PATH), `off`, or `required` (the server refuses to start without one). A
+project's own `.gitleaks.toml` is honoured. The startup line and `status`
+say which passes are running and, if gitleaks is off, why.
 
 **False-positive rate, measured:** 2 findings across 1,291 real symbols
 (0.2%), both correct refusals of code that *manipulates* keys rather than
@@ -474,12 +533,51 @@ CREATE TABLE patches (
   tin          INTEGER,
   tout         INTEGER,
   cache_hit    INTEGER,            -- 43% measured
-  ms           INTEGER
+  ms           INTEGER,
+  prompt_ver   TEXT,               -- fingerprint of the system prompt used
+  entity       TEXT                -- which configured worker served it
 );
 ```
 
 Everything is recorded, including rejected attempts and which gate rejected
 them. That is where the information to calibrate the system lives.
+
+`entity` is load-bearing rather than decorative, and it was added *before*
+the pool that made fallback possible rather than after. With a single worker
+it is redundant. The moment a role can fall back to a second endpoint, a
+rejection rate grouped only by `(porta, prompt_ver)` silently averages two
+different models together and stops meaning anything — and the run that
+produced those rows cannot be re-attributed afterwards. Both columns are
+added by an idempotent `ALTER TABLE` on open, so a log written before either
+existed keeps working and simply carries NULLs for the rows that predate
+them.
+
+A second table records endpoint reachability, which `patches` structurally
+cannot:
+
+```sql
+CREATE TABLE health (
+  id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts      TEXT NOT NULL,
+  session TEXT,
+  entity  TEXT NOT NULL,
+  state   TEXT NOT NULL,      -- up | down | error
+  detail  TEXT,               -- HTTP status or exception summary
+  ms      INTEGER
+);
+```
+
+`patches` is a table of patches. An endpoint that was never reachable
+produced none — the pool fell over to the next entity and the attempt left
+no trace — so "how often was the local box down?" was unanswerable from the
+log and depended on whoever happened to be watching stderr.
+
+Two deliberate choices. It is a **separate table**, because a probe is not a
+patch and mixing them would corrupt every per-patch aggregate in `status.py`.
+And only **state transitions** are written, never every probe: the question
+is when an endpoint went down and when it came back, and a row per probe
+would bury that while making the table grow with traffic rather than with
+events. A laptop switched off all afternoon produces one row.
 
 ### Measurements, not conclusions
 
@@ -592,6 +690,26 @@ For Python, `ast` covers both jobs — also stdlib, also official, with exact
 its own official tooling**, which turns out more coherent than forcing a
 common third-party grammar.
 
+**JavaScript breaks that symmetry on purpose, in one place only.** There is
+no official AST-producing tool for JavaScript — only `node --check`, which
+covers validation and stays exactly as official as `php -l`/`ast.parse()`.
+Extraction has no equivalent, and the decision
+(`brainstorm/java-javascript-final-plan.md` §1) is that officiality is
+absolute for validation and only a fidelity proxy for extraction: the
+official PHP tokenizer did not, on its own, prevent the interpolation-brace
+corruption above — what caught it was `extract.php`'s own reconstruction
+check plus calibration, both things this project builds regardless of a
+parser's provenance. So extraction accepts Acorn, the de facto reference
+JavaScript parser (underneath ESLint, Webpack, and Babel's parser lineage),
+**vendored as a single pinned, hash-checked file** rather than an
+`npm`-resolved dependency — see `mcp_bifrost/languages/vendor/PROVENANCE.md`.
+`extract.js` carries the same self-check discipline `extract.php` does,
+adapted to what Acorn's tree allows: a UTF-8 round-trip check, and a
+per-symbol correspondence check between Acorn's UTF-16 positions and the
+converted byte offsets. Calibrated against the real target's 36-file, 1,074
+symbol JavaScript corpus: zero extractor aborts, zero self-check failures
+(`brainstorm/calibration-js.md`).
+
 `LanguageAdapter` is still needed as an abstraction. What varies between
 languages is the adapter's *implementation*, not its shape.
 
@@ -673,8 +791,87 @@ before it was caught. Both are covered by mutation-verified regression tests.
   performs the round trip and compares; when it does not hold, the block is
   sent with its real indentation instead. Verified across 317 Python symbols.
 
-**Out of scope for now:** documentation export, Java, diff preview for large
-changes, automated branches and PRs.
+**Phase 5 — JavaScript — ✅ DONE**
+
+Planned in `brainstorm/java-javascript.md`, decided and phased in
+`brainstorm/java-javascript-final-plan.md`, calibrated in
+`brainstorm/calibration-js.md`. JavaScript went first among the two
+languages that document considered — ahead of Java, which has no JDK, no
+corpus, and no caller on the machine this was built on — on toolchain
+availability and because a production frontend was already waiting for it.
+
+- Extraction: vendored Acorn, byte-offset conversion, self-check (§12).
+  Static and instance methods of one name (`Foo.bar` / `Foo.static bar`)
+  disambiguated the same way `get`/`set` already were.
+- Validation: `node --check` against a real temp file, not stdin —
+  `--input-type` cannot be combined with a file path at all, and a path
+  gets Node's own module-vs-script detection for free.
+- `check_symbol_set` now runs on the **replace** path (`fix_symbol`,
+  `fix_symbols`), not only on insertion — closing a silent-corruption path
+  where a worker that drops a trailing `;` lets automatic semicolon
+  insertion merge two statements into one, with every other gate reporting
+  green. Language-agnostic; lands for every adapter, not only JavaScript's.
+- A new `check_extraction` gate parses our own extracted slice before it is
+  ever sent to the worker — the historical PHP interpolation-brace bug
+  would have been caught here, before a single byte reached the model.
+- `check_substance` (gate 3) takes per-language keyword/variable patterns
+  instead of a hardcoded PHP set.
+- Calibrated against the real target's 36-file, 1,074-symbol corpus: 30/30
+  clean across every gate, after fixing two bugs in the calibration harness
+  itself (a sampling bug that put every case in one file, and a signature
+  regex that missed bare class methods) — neither was the worker's fault.
+- **Open, deliberately not decided here:** per-write wall time on a large
+  file (5,384 lines) measured at 3.0 s after removing one redundant
+  extraction call — still above the 1.5 s figure the phase plan used as a
+  trigger for reconsidering a persistent Node process. That decision is
+  left open rather than made unilaterally; see
+  `brainstorm/java-javascript-final-plan.md` §3.7.
+
+**Phase 6 — Java — ✅ DONE**
+
+Probed in `brainstorm/jv1-probes.md`, built and validated in
+`brainstorm/jv2-results.md`. Both probes that could have forced a redesign
+(does `getEndPosition()` work by default; does `.parse()` tolerate
+unresolved imports) came back clean, so the design in
+`brainstorm/java-javascript-plan.md` §4 was built as planned.
+
+- Extraction: `com.sun.source.*`, `.parse()` only, a compile-once cache
+  (`~/.cache/mcp-bifrost/`) keyed by JDK version — source-launch measured
+  at 2.2× the cost of a precompiled class.
+- Overloads (`Foo.bar(int)` / `Foo.bar(String)`) disambiguated by declared
+  parameter types in the fqn, the same shape RF-8 already forced for
+  JavaScript's static/instance collision.
+- Constructors resolve to the class's own name, not the tree's internal
+  `<init>` token. Annotations and modifiers need no manual back-walk
+  (unlike PHP); Javadoc does, since comments are not tree nodes.
+- Validated against `google/gson` (122 real files, 1,174 symbols, zero
+  aborts) — no first-party Java exists on the machine this was built on,
+  so this is the honest substitute §9.9 anticipated, named as such rather
+  than presented as evidence of production-readiness.
+- 10 chained corrections against a real 2,005-line file, `revert_session`
+  restoring it byte for byte. Per-write wall time measured at 5.9s —
+  worse than JavaScript's, for a cause already found rather than a new
+  one: even a precompiled extractor invocation costs ~970ms before a
+  single token is read (sixteen times bare JVM startup), because building
+  a `JavacTask` sets up the whole compiler machinery regardless of file
+  size. Left open, same reasoning as JavaScript's open timing question.
+- **Calibrated against `deepseek-chat` — `brainstorm/calibration-java.md`.**
+  30 real cases from the same Gson corpus: 30/30 on `json_ok`, `offsets_ok`,
+  `syntax_ok`, `perimeter_ok`; 27/27 on `sig_ok` after fixing a harness bug
+  (below); 10/10 on `identity_ok` and `no_loss` — the same margin every
+  other language showed. Found, and fixed in the shared calibration code
+  rather than Java-specifically: `sig_ok` scored **every** container-kind
+  pick (a whole interface or enum, not a method) as a failure regardless of
+  language, because `signature()` correctly returns `None` for a
+  declaration with no `name(params)` shape and the check treated
+  `None == None` as a mismatch. Java's corpus was the first to expose it —
+  short interfaces and enums are far more common in Java than in the other
+  three languages' calibrated corpora — but the fix protects every future
+  language's calibration, not only Java's.
+
+**Out of scope for now:** documentation export, diff preview for large
+changes, automated branches and PRs, TypeScript and JSX (a different parser
+and a different decision — see the final plan's §10).
 
 ---
 

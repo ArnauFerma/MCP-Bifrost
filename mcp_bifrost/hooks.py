@@ -23,7 +23,9 @@ persuasive.
 
 Two triggers are denied outright rather than nudged. The first is the
 mechanical case above — a new file in a directory where several siblings
-already share its extension, answered with `create_file(model_from=...)`. The
+already share its extension, answered with `create_file(model_from=...)`,
+and, like the second, only inside a project whose `.mcp.json` registers this
+server. The
 second is broader and is the one that incident demanded: any `Edit` or `Write`
 to an existing file whose extension this server adapts, inside a project whose
 `.mcp.json` actually registers this server. That combination is not a judgment
@@ -35,6 +37,13 @@ one-shot marker file lets a genuinely unaddressable edit through at the cost
 of one command — a gate with no exit is one that gets removed the first time
 it is wrong.
 
+A third, unrelated rule protects Vör's consent: no agent tool may write a
+`vor-consent.json`, and no `Bash` command may mention that file or run
+`vor on`/`enable`/`forget`, with no override. This is a guard against an agent
+acting by accident or by instruction, not a security boundary: anyone with a
+shell on the machine can write that file themselves. Its job is to make sure
+consent is given by a person in a terminal, never by a tool call.
+
 This module is every part of that: the reminder and the deny decision
 (`hook_guard`), and the settings.json surgery that wires the hook up
 (`init_hook`), so installing it is one command rather than a snippet to copy
@@ -44,6 +53,7 @@ by hand.
 from __future__ import annotations
 
 import json
+import re
 import sys
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -76,7 +86,7 @@ MIN_SIBLINGS = 3
 # pulls in the worker, the gates and the patcher behind it.
 # tests/test_hooks.py asserts the two stay in sync, so the duplication
 # cannot drift silently.
-ADAPTED_EXTENSIONS = frozenset({".php", ".py"})
+ADAPTED_EXTENSIONS = frozenset({".php", ".py", ".js", ".mjs", ".cjs", ".java"})
 
 # Where the one-shot escape marker lives, relative to the project root.
 # Inside `.bifrost/` because that directory is already this server's own
@@ -93,6 +103,35 @@ def _nearest_sibling(target_stem: str, siblings: list[Path]) -> Path:
     """
     return max(siblings,
               key=lambda p: SequenceMatcher(None, target_stem, p.stem).ratio())
+
+
+# Enrolling JavaScript widens ADAPTED_EXTENSIONS' blast radius in a way PHP and Python's inclusion never did (see brainstorm/java-javascript-final-plan.md, the RF-14 finding) — a JavaScript project routinely contains vendored bundles, build output and minified artefacts that are not first-party source at all, and denying a raw edit to one of those points the orchestrator at a tool that cannot help: extraction on a minified file produces one enormous "symbol", the size gate refuses it, and the only way through is the one-shot override, every single time. Note this is scoped to JavaScript specifically — PHP and Python projects have not needed it in practice.
+_GENERATED_PATH_PARTS = frozenset({"node_modules", "dist", "build", "vendor"})
+
+# Calibrated against this project's own real target (36 first-party files, the largest a genuine 271 KB / 5,384 lines) — mean line length is the signal, not raw size, because a byte-size ceiling excludes exactly the busiest legitimate files. Hand-written JavaScript in that corpus averages 46 to 53 characters per line; minified output is not comparable at any multiple of that, so 300 leaves a wide margin on both sides.
+_MINIFIED_MEAN_LINE_LENGTH = 300
+
+def _looks_generated_or_vendored(path: Path) -> bool:
+    """
+    True if `path` is the kind of JavaScript file first-party source almost
+    never is: a vendored bundle, build output, or minified artefact. Used
+    only to narrow the adapted-file-edit trigger for `.js`/`.mjs`/`.cjs` —
+    denying an edit here would point at a tool (`fix_symbol`, `fix_range`)
+    that genuinely cannot help with content shaped like this.
+    """
+    if path.suffix.lower() not in (".js", ".mjs", ".cjs"):
+        return False
+    if any(part in _GENERATED_PATH_PARTS for part in path.parts):
+        return True
+    if path.stem.endswith(".min"):
+        return True
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    lines = text.splitlines() or [""]
+    mean_len = sum(len(l) for l in lines) / len(lines)
+    return mean_len > _MINIFIED_MEAN_LINE_LENGTH
 
 
 def _bifrost_project_root(target: Path) -> Path | None:
@@ -168,29 +207,25 @@ def _deny_reason(payload: dict) -> str | None:
     server's editing tools was built for, so a raw Edit there is a miss by
     construction, not a judgment call. Second: RF-13's original new-file
     gate — `Write` to a file that does not yet exist, in a directory where
-    `MIN_SIBLINGS` or more files already share its extension. Nothing here
+    `MIN_SIBLINGS` or more files already share its extension, likewise only
+    inside a project whose .mcp.json registers this server. Nothing here
     reads a file's contents or guesses intent — a suffix, an existence
     check, a directory listing and a config file are the whole basis, which
     is what makes denying rather than suggesting defensible. Returns the
     `permissionDecisionReason`, or None to fall through to the advisory
     reminder.
     """
-    file_path = (payload.get("tool_input") or {}).get("file_path")
-    if not file_path:
+    if payload.get("tool_name") not in ("Edit", "Write"):
         return None
 
-    target = Path(file_path)
-    if not target.is_absolute():
-        cwd = payload.get("cwd")
-        if cwd:
-            target = Path(cwd) / target
-
-    if payload.get("tool_name") not in ("Edit", "Write"):
+    target = _payload_target(payload)
+    if target is None:
         return None
 
     # First trigger: adapted-language gate.
     if (target.suffix.lower() in ADAPTED_EXTENSIONS
             and target.exists()
+            and not _looks_generated_or_vendored(target)
             and (root := _bifrost_project_root(target)) is not None):
         if _consume_override(root):
             return None
@@ -213,6 +248,14 @@ def _deny_reason(payload: dict) -> str | None:
     if len(siblings) < MIN_SIBLINGS:
         return None
 
+    # Same scope as the first trigger: outside a project whose .mcp.json
+    # registers this server there is no create_file to point at and no
+    # override to escape with, so the gate must not exist there (C3).
+    root = _bifrost_project_root(target)
+    if root is None:
+        return None
+    if _consume_override(root):
+        return None
     nearest = _nearest_sibling(target.stem, siblings)
     return (
         f"Blocked: {target.name} does not exist yet, and "
@@ -225,8 +268,62 @@ def _deny_reason(payload: dict) -> str | None:
     )
 
 
+def _payload_target(payload: dict) -> Path | None:
+    file_path = (payload.get("tool_input") or {}).get("file_path")
+    if not file_path:
+        return None
+
+    # The payload's own cwd is the client's working directory, which is what
+    # a relative file_path is relative to, and it wins over this process's
+    # cwd whenever it is present. When it is absent, this process's cwd is a
+    # guess, but it is strictly better than leaving the path relative — an
+    # unresolved relative path has an empty .parents, so the project-root
+    # walk only ever checks one directory and the scope check silently fails
+    # for every file not sitting in the repository root, meaning the deny
+    # gate never fires for exactly the edits it exists to block. Also note
+    # the trailing target.resolve() normalizes ".." segments before the
+    # .mcp.json walk and judges a symlinked file by where it actually lives.
+    target = Path(file_path)
+    if not target.is_absolute():
+        target = Path(payload.get("cwd") or Path.cwd()) / target
+    return target.resolve()
+
+
+CONSENT_FILE = "vor-consent.json"
+_EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+# `vor on|enable|forget` (also `mcp-bifrost-vor ...`), or any mention of the
+# consent file. `vor` alone, `vor off`, `vor export`, `vor -h` and names like
+# test_vorcli.py are not matched.
+_CONSENT_COMMAND = re.compile(
+    r"vor-consent|(?<![\w.])vor\s+(?:on|enable|forget)\b")
+_CONSENT_REASON = (
+    "Blocked: Vör consent must be given by a person, in a terminal, with "
+    "`vor on` (and data deleted with `vor forget`). An agent may not write "
+    "the consent file or run those commands, and the one-shot override does "
+    "not apply. Ask the person to run it themselves.")
+
+
+def _consent_deny_reason(payload: dict) -> str | None:
+    tool = payload.get("tool_name")
+    tool_input = payload.get("tool_input") or {}
+    if tool in _EDIT_TOOLS:
+        path = tool_input.get("file_path") or tool_input.get("notebook_path")
+        if isinstance(path, str) and Path(path).name == CONSENT_FILE:
+            return _CONSENT_REASON
+    elif tool == "Bash":
+        command = tool_input.get("command")
+        if isinstance(command, str) and _CONSENT_COMMAND.search(command):
+            return _CONSENT_REASON
+    return None
+
+
 def hook_guard_output(payload: dict | None = None) -> dict:
-    reason = _deny_reason(payload or {})
+    payload = payload or {}
+    reason = _consent_deny_reason(payload)
+    if reason is None and payload.get("tool_name") == "Bash":
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
+    if reason is None:
+        reason = _deny_reason(payload)
     if reason is not None:
         return {
             "hookSpecificOutput": {
@@ -235,6 +332,12 @@ def hook_guard_output(payload: dict | None = None) -> dict:
                 "permissionDecisionReason": reason,
             }
         }
+    # The hook is installed globally, and the reminder names tools that only
+    # exist where this server is registered — elsewhere it is noise that
+    # points at nothing, so stay silent.
+    target = _payload_target(payload)
+    if target is None or _bifrost_project_root(target) is None:
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
     return {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -289,20 +392,25 @@ def init_hook(settings_path: Path) -> str:
 
     pre = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
 
-    for block in pre:
-        if block.get("matcher") == "Edit|Write":
-            if any(MARKER in h.get("command", "")
-                   for h in block.get("hooks", [])):
-                return f"already present in {settings_path}"
-            block.setdefault("hooks", []).append(
-                {"type": "command", "command": MARKER})
-            break
-    else:
-        pre.append({
-            "matcher": "Edit|Write",
-            "hooks": [{"type": "command", "command": MARKER}],
-        })
+    changed = False
+    for matcher in ("Edit|Write", "Bash", "MultiEdit|NotebookEdit"):
+        for block in pre:
+            if block.get("matcher") == matcher:
+                if not any(MARKER in h.get("command", "")
+                           for h in block.get("hooks", [])):
+                    block.setdefault("hooks", []).append(
+                        {"type": "command", "command": MARKER})
+                    changed = True
+                break
+        else:
+            pre.append({
+                "matcher": matcher,
+                "hooks": [{"type": "command", "command": MARKER}],
+            })
+            changed = True
 
+    if not changed:
+        return f"already present in {settings_path}"
     settings_path.write_text(json.dumps(data, indent=2) + "\n")
     return f"added to {settings_path}"
 

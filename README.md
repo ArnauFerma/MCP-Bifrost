@@ -1,9 +1,9 @@
-<!-- mcp-name: io.github.FixemBCN/mcp-bifrost -->
+<!-- mcp-name: io.github.ArnauFerma/mcp-bifrost -->
 
 <picture>
   <source media="(prefers-color-scheme: dark)"
-          srcset="https://raw.githubusercontent.com/FixemBCN/MCP-Bifrost/main/assets/Bifrost_Logo_DarkBackground.png">
-  <img src="https://raw.githubusercontent.com/FixemBCN/MCP-Bifrost/main/assets/Bifrost_Logo_transparentBackground.png"
+          srcset="https://raw.githubusercontent.com/ArnauFerma/MCP-Bifrost/main/assets/Bifrost_Logo_DarkBackground.png">
+  <img src="https://raw.githubusercontent.com/ArnauFerma/MCP-Bifrost/main/assets/Bifrost_Logo_transparentBackground.png"
        alt="MCP-Bifrost" width="60" align="right">
 </picture>
 
@@ -13,10 +13,10 @@
 result passing through the expensive one's context — and without writing
 anything to disk that does not compile.**
 
-[![tests](https://github.com/FixemBCN/MCP-Bifrost/actions/workflows/tests.yml/badge.svg)](https://github.com/FixemBCN/MCP-Bifrost/actions/workflows/tests.yml)
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/FixemBCN/MCP-Bifrost/blob/main/LICENSE)
+[![tests](https://github.com/ArnauFerma/MCP-Bifrost/actions/workflows/tests.yml/badge.svg)](https://github.com/ArnauFerma/MCP-Bifrost/actions/workflows/tests.yml)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/LICENSE)
 [![python](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/)
-[![targets](https://img.shields.io/badge/targets-PHP%20%7C%20Python-777)](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/comparison.md)
+[![targets](https://img.shields.io/badge/targets-PHP%20%7C%20Python%20%7C%20Java%20%7C%20JavaScript-777)](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/comparison.md)
 
 An MCP server that takes code work already analysed and split up by an
 orchestrating model, extracts the exact target block with the language's own
@@ -48,7 +48,7 @@ pass through its context at all.
 |---|---|---|
 | 202 methods × ~800 tok | **~161,000 tok** — exceeds a context window | ~15,000 tok |
 
-**The honest version** (see [RF-4](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/critical-review.md)): for a single
+**The honest version** (see [RF-4](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/critical-review.md)): for a single
 small edit the saving is real but modest, because the orchestrator usually
 had to read the code anyway to say what it wanted. The order-of-magnitude win
 is in volume — transformations across many symbols where the instruction can
@@ -63,7 +63,7 @@ realised saving was zero, because the blocks were composed by the
 orchestrator rather than by a worker, and every one of those bytes was paid
 before Bifrost saw them. The log records what crossed the boundary, not
 where it was written. [The worked
-example](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/architecture.md)
+example](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/architecture.md)
 is in §11, kept unflattering on purpose.
 
 ---
@@ -73,17 +73,18 @@ is in §11, kept unflattering on purpose.
 - **Exploratory work.** "Find why this crashes" is not an instruction Bifrost
   can execute. It needs to know the symbols before it starts.
 - **Single small edits.** The token arithmetic is marginal, and we say so
-  ([RF-4](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/critical-review.md)). Use your agent's normal edit tool.
+  ([RF-4](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/critical-review.md)). Use your agent's normal edit tool.
 - **Latency-sensitive loops.** ~2.6 s per block, measured against DeepSeek.
-- **Anything that is not PHP or Python.** Adding a language means writing a
-  parser adapter, not rewriting the core — but it is not there today.
+- **Anything that is not PHP, Python, Java or JavaScript.** Adding a
+  language means writing a parser adapter, not rewriting the core — but it
+  is not there today.
 - **Cross-file refactors where one edit's shape depends on another's
   outcome.** `patch_group` gives atomicity, not sequencing.
 - **Codebases with no way of telling you something broke.** Every gate here
   checks form; none understands meaning.
 
 How this sits next to Aider, Serena and fast-apply models — including where
-they are better — is in [`docs/comparison.md`](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/comparison.md).
+they are better — is in [`docs/comparison.md`](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/comparison.md).
 
 ---
 
@@ -115,14 +116,15 @@ passes.
 **Three are on by default, not four.** The substance gate is a coarse regex
 check that never fired during calibration, and a gate that rejects good
 patches is worse than one waiting to be armed. Enable it with
-`substance_gate=True` before bulk work.
+`substance_gate=True` before bulk work (or `BIFROST_SUBSTANCE_GATE=1` for the
+installed server, which has no constructor to pass an argument to).
 
 A "perimeter check" comparing bytes outside the target range was specified,
 built, and then **deleted**: the server rebuilds the file as
 `original[:start] + block + original[end:]`, so the perimeter is preserved by
 construction and the check can never fail. Calibration confirmed it — the
 gate reported 9/9 while three files were left syntactically broken. See
-[RF-1](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/critical-review.md).
+[RF-1](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/critical-review.md).
 
 ### Rollback
 
@@ -175,12 +177,85 @@ vLLM:
 
 No key is needed when the endpoint is not the default one.
 
+### More than one worker
+
+Those two variables configure a single worker for every call. To run several,
+write `.bifrost/entities.toml` instead — named endpoints, plus an ordered
+preference list per role:
+
+```toml
+[entities.qwen-local]
+base_url = "http://localhost:11434/v1"
+model    = "qwen2.5-coder:7b"
+
+[entities.deepseek]
+base_url    = "https://api.deepseek.com"
+model       = "deepseek-chat"
+api_key_env = "DEEPSEEK_API_KEY"      # variable name, never the key
+
+[roles]
+transform = ["qwen-local", "deepseek"]   # local first, hosted as fallback
+query     = ["qwen-local"]
+review    = ["deepseek"]
+```
+
+`mcp-bifrost-worker add | init | list | use | enable | disable` edits the same
+file from the terminal. The environment still wins wholesale when
+`BIFROST_WORKER_BASE_URL` or `BIFROST_WORKER_MODEL` is set, and `list` says so
+rather than letting the override be silent.
+
+**A local endpoint that is switched off does not need to be disabled by
+hand.** The pool probes reachability once at the start and then every ten
+calls, so a closed laptop costs one short check rather than a full connect
+timeout on every call, and a machine that comes back is picked up without a
+restart. The probe is a `GET /models` with a 5-second timeout — it never
+sends a completion and never spends tokens. It is advisory, not
+authoritative: if everything looks down, the pool tries anyway, because the
+probe checks a different endpoint than the one that does the work. State
+changes land in the log's `health` table (`up` / `down` / `error`) and in
+`mcp-bifrost-status` under **Worker health** — the only place an endpoint
+that produced no patches is visible at all.
+
+The point is less failover than **role assignment**. `review` is the
+semantic-review gate, whose job is to catch the worker silently dropping
+logic; running it on the same model that just wrote the code — or a weaker one
+— makes it a rubber stamp. Fallback is deliberately narrow for the same
+reason: it fires on transport failures only, never on a bad answer, because a
+bad answer is a quality signal you need to see rather than a cost to absorb.
+Every fallback lands in the log's `entity` column, and `mcp-bifrost-status`
+breaks the pass rate down by entity.
+
 ### Worker compatibility
 
-**No local model has been measured yet.** The endpoint is configurable and
-the protocol is a plain OpenAI-compatible chat completion, but this
-repository does not publish claims it has not measured — and that includes
-claims in its own favour.
+**A local model has now been measured, and the result is mixed.**
+`qwen2.5-coder:7b` (Q4_K_M, 32k context) over Ollama on a LAN machine, run
+against this repository's own Python: **8 of the 9 cases completed** before
+the run hit a wall-clock limit, and they split cleanly by task class.
+
+| Task class | Result |
+|---|---|
+| `identity` — return the block unchanged | **3/3** byte-identical |
+| `guard` — add an early-return guard | **3/3** applied cleanly |
+| `phpdoc` — add a docblock above the symbol | **0/3** — every one rejected |
+
+The three docblock failures were not near-misses: one dropped lines
+(`no_loss`), one produced code that would not parse (`syntax_ok`), and one
+did both. **Every one was caught by a gate and none reached disk** — which
+is the design working exactly as intended, and also a 33% failure rate on
+one of the three task classes. A worker you would have to retry on a third
+of your instructions is usable; it is not the same as DeepSeek's 9/9.
+
+Two things it did get right without exception: valid JSON on every call, and
+no markdown fences. Ollama maps `response_format: {"type":"json_object"}`
+onto a grammar constraint, so the malformed-JSON failure that usually sinks
+a small worker cannot occur there at all.
+
+**Latency is the other half of the answer.** Warm, that model took
+**6.9–8.6 s** on a two-line function; across the real 6–56 line methods in
+the calibration it averaged **over a minute per case**, against DeepSeek's
+measured 2.6 s mean. A cold first call costs **36 s** while Ollama pages the
+model into VRAM. On this hardware a local worker buys privacy and marginal
+cost, not speed.
 
 The instrument exists. Point it at your endpoint:
 
@@ -194,6 +269,7 @@ python3 calibratge/calibra.py --cases 9
 | Worker | Valid JSON | Byte-identical (identity task) | No lines lost | Unfenced | Latency |
 |---|---|---|---|---|---|
 | DeepSeek (`deepseek-chat`, API) | 9/9 | 3/3 | 3/3 | 9/9 | 2.6 s |
+| Qwen2.5-Coder-7B (Q4_K_M, Ollama, LAN) — *8/9 cases; docblock task failed 3/3* | 8/8 | 3/3 | 5/8 | 8/8 | >60 s/case |
 | *your model here* | | | | | |
 
 If you run it, open a PR with the row. Numbers that make a model look bad are
@@ -224,7 +300,10 @@ write. Where a secret is a self-contained token it is swapped for a
 placeholder, the worker transforms the code around it, and the original goes
 back before the file is written — every placeholder must return exactly once
 or nothing is written at all. What cannot be safely redacted blocks the send
-outright. Measured false-positive rate on a real codebase: 2 findings across
+outright. If [gitleaks](https://github.com/gitleaks/gitleaks) (8.19+) is
+installed, it runs as a second pass over the redacted text and blocks on
+anything its ~200 vendor rules find (`BIFROST_GITLEAKS=auto|off|required`;
+about 0.7s per call). Measured false-positive rate on a real codebase: 2 findings across
 1,291 symbols, both correct refusals of code that *manipulates* keys rather
 than holding one. That count is from 0.1.0, when the symbol map held methods
 and functions only; classes became addressable in 0.1.4, so a rerun today
@@ -257,9 +336,13 @@ way it comes out gets published.
 
 ## Quick start
 
-Python 3.11+. **No runtime dependencies** — the server runs on the standard
-library, and each language is parsed by its own official tooling (`php` as an
-external binary, `ast` from the stdlib).
+Python 3.11+. **No runtime dependencies resolved at install time** — the
+server runs on the standard library, PHP, Python and Java are each parsed by
+their own official tooling (`php` as an external binary, `ast` from the
+stdlib, the JDK's own Compiler Tree API for Java — a JDK, not just a JRE,
+is needed), and JavaScript's extraction uses Acorn, vendored as a single
+pinned file rather than an `npm`-installed package (`node` is still needed,
+for extraction and for `node --check` validation).
 
 ```bash
 pipx install mcp-bifrost      # or: uv tool install mcp-bifrost
@@ -352,19 +435,29 @@ its `PYTHONPATH` at the `main` worktree, not at the checkout you develop in.
 Or from source, without installing:
 
 ```bash
-git clone https://github.com/FixemBCN/MCP-Bifrost.git
+git clone https://github.com/ArnauFerma/MCP-Bifrost.git
 cd MCP-Bifrost
-python3 -m unittest discover tests    # 308 tests, ~32s
+python3 -m unittest discover tests    # 473 tests, ~1.5 min
 python3 -m mcp_bifrost.server         # same server, PYTHONPATH=.
 ```
 
-**Without `php` on your PATH you will see `OK (skipped=80)`,** and that is the
-expected result: those 80 tests drive the real PHP tokenizer, so on a machine
-with no PHP there is nothing for them to prove. The remaining 228 — gates,
-patcher, budget, Heimdall, the Python adapter — run on the standard library
-alone. Install `php-cli` if you want the PHP half proven on your own machine;
-[CI](https://github.com/FixemBCN/MCP-Bifrost/actions/workflows/tests.yml) runs
-both environments on every push. `git` guards 91 tests the same way.
+**Without `php`, `node`, a JDK, or `git` on your PATH, some tests skip
+rather than fail** — that is the expected result, not a broken install.
+Without `php` alone you will see `OK (skipped=112)`: those tests drive the
+real PHP tokenizer, so on a machine with no PHP there is nothing for them
+to prove. `node` guards the JavaScript adapter's tests the same way —
+extraction goes through the vendored Acorn parser, but validation
+(`node --check`) and the extractor itself both need a real Node runtime to
+exercise for real. A JDK (checked via `javac`, not `java` — a bare JRE is
+not enough) guards the Java adapter's tests, which shell out to the real
+`javac`/`java` compiler toolchain with no mocking. `git` guards every test
+that exercises rollback (`revert_patch`, `revert_session`), since the blob
+store they restore from is git's own object store. The tests that need
+none of these — gates, patcher, budget, Heimdall — run on the standard
+library alone. Install `php-cli`, `nodejs` and a JDK if you want the full
+suite proven on your own machine;
+[CI](https://github.com/ArnauFerma/MCP-Bifrost/actions/workflows/tests.yml) runs
+both environments on every push.
 
 **The key does not go in that file.** Put it in `.bifrost.env` at your project
 root, which the server reads when the environment does not carry it:
@@ -377,7 +470,7 @@ echo ".bifrost.env" >> .gitignore
 
 Or skip the key entirely and point `BIFROST_WORKER_BASE_URL` at a local
 model. Full instructions, and what to do before pointing this at anything
-that matters, are in [the manual](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/manual.md).
+that matters, are in [the manual](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/manual.md).
 
 ### Tools
 
@@ -385,13 +478,54 @@ that matters, are in [the manual](https://github.com/FixemBCN/MCP-Bifrost/blob/m
 |---|---|
 | `fix_symbols` | one instruction across many symbols — **the main one** |
 | `fix_symbol` / `fix_range` | rewrite one symbol, or an explicit line range — optional `verify` command, reverted on failure |
+| `describe_symbol` / `summarise_file` | read-only: ask what a symbol or a file does, without loading it into your own context |
+| `classify_symbols` | read-only: filter/classify every symbol in a file by one yes/no question, in parallel |
+| `status` | read-only: calls made, tokens spent/saved, rejections by gate, budget, uptime |
 | `insert_symbol` / `insert_case` | add a function, method or class, or a branch to a switch router |
 | `create_file` | write a new file, optionally by analogy with an existing one — optional `verify` command, deleted on failure |
 | `patch_group` | several operations as one transaction |
 | `export_docs` / `publish_session` | changelog from the log; batch onto a reviewable branch |
 | `revert_patch` / `revert_session` | undo one patch, or the whole batch |
 
+The read-only tools touch no file, so none of the write gates apply to them —
+only Heimdall, since the code they ask about still leaves the machine to be
+read. `Engine(semantic_review=True)` (or `BIFROST_SEMANTIC_REVIEW=1` for the
+installed server, which has no constructor to pass an argument to) turns on
+a second, independent worker call that judges whether a rewrite silently
+dropped logic the instruction never asked to remove — the semantic
+alternative to the regex-based `check_substance` gate, which stays off by
+default for the same reason.
+
 ---
+
+## Vör (optional)
+
+Vör records a project's code, your instructions and the model's answers so a
+smaller model can be trained on them. It is off by default, per project.
+
+```sh
+pipx install /path/to/MCP-Bifrost     # gives you the `vor` command
+vor on                                # in a project: start recording (asks y/N)
+vor off                               # stop
+vor export data.jsonl                 # write the training data
+vor forget                            # delete this project's Vör data, here and on the collector (asks y/N)
+```
+
+`vor -h` is the whole manual in one screen. To send the data to a central
+collector instead of keeping it on this machine: `vor central http://<tailscale-ip>:8797`
+(see [deploy/collector/README.md](deploy/collector/README.md)); `vor local`
+undoes it. `vor forget` needs a terminal and deletes the project's data on the collector
+first, then here (`vor forget --local` skips the collector; `.bifrost/history.db`, the undo log,
+is never touched).
+
+### What consent guarantees
+
+- Consent is recorded by a person, in a terminal, with `vor on`; it refuses to run without one.
+- `.bifrost/vor-consent.json` records who (OS user), when and the exact explanation shown (with its sha256).
+- With a central collector, sync sends that record before any training row. The collector keeps it and refuses interactions of a project that has none (409); the summary page shows "consent since ..." per project. `vor forget` deletes it with the rest.
+- The agent hook (`mcp-bifrost init-hook`) stops agents from writing the consent file and from running `vor on`, `vor enable` or `vor forget`.
+- This is NOT a guarantee against someone with shell access on the machine, who can write the file. It makes consent deliberate and auditable, not unforgeable.
+- Rows sent to a collector before this version have no consent record there; the collector leaves them as they are.
 
 ## Calibration
 
@@ -416,7 +550,7 @@ fences, 2.6 s average latency.
 
 It also caught a byte-offset bug that had nothing to do with the worker and
 would have corrupted files silently in production. Full write-up:
-[docs/calibration.md](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/calibration.md).
+[docs/calibration.md](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/calibration.md).
 
 ---
 
@@ -425,12 +559,12 @@ would have corrupted files silently in production. Full write-up:
 | Path | What |
 |---|---|
 | `mcp_bifrost/` | the server |
-| [`CHANGELOG.md`](https://github.com/FixemBCN/MCP-Bifrost/blob/main/CHANGELOG.md) | what changed in each version, and why it was wrong before |
-| [`docs/`](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/) | manual, architecture, critical review, calibration, comparison, licensing |
+| [`CHANGELOG.md`](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/CHANGELOG.md) | what changed in each version, and why it was wrong before |
+| [`docs/`](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/) | manual, architecture, critical review, calibration, comparison, licensing |
 | `tests/` | 308 tests — 80 need `php`, 91 need `git`, skipped when absent |
-| [`brainstorm/`](https://github.com/FixemBCN/MCP-Bifrost/blob/main/brainstorm/) | the working record — how each decision was reached, including the reversed ones |
+| [`brainstorm/`](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/brainstorm/) | the working record — how each decision was reached, including the reversed ones |
 | `calibratge/` | the measurement harness |
-| [`.github/`](https://github.com/FixemBCN/MCP-Bifrost/blob/main/.github/workflows/tests.yml) | the workflow the badge reports: the suite with `php`, and again without it |
+| [`.github/`](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/.github/workflows/tests.yml) | the workflow the badge reports: the suite with `php`, and again without it |
 
 ---
 
@@ -455,7 +589,7 @@ produced twelve findings. Two killed design elements I had approved: the
 central "perimeter check" the spec relied on turned out to be incapable of
 failing, and the project's stated justification — token savings — was shown
 to be marginal for single edits and only decisive in bulk. Both are
-preserved, unedited, in [`brainstorm/`](https://github.com/FixemBCN/MCP-Bifrost/blob/main/brainstorm/).
+preserved, unedited, in [`brainstorm/`](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/brainstorm/).
 
 **Measurement before code.** Rather than trusting the design, a calibration
 harness was built first and run against the real worker on real code. It
@@ -497,7 +631,7 @@ write anything it cannot verify — not from manual audit.
 
 If that is not the kind of confidence you want in a tool that edits your
 source files, that is a reasonable position, and the
-[responsibility section](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/manual.md#responsibility) is specific about
+[responsibility section](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/manual.md#responsibility) is specific about
 what the gates do and do not catch.
 
 ### Why this is in the README
@@ -512,11 +646,11 @@ adversarial review and the measurements — including the parts where the AI
 was wrong and said so.
 
 **This account stops at the first release, and the work did not.** What has
-happened since is in [`CHANGELOG.md`](https://github.com/FixemBCN/MCP-Bifrost/blob/main/CHANGELOG.md),
+happened since is in [`CHANGELOG.md`](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/CHANGELOG.md),
 which records each defect as it was found and what it had been doing
 unnoticed; how the design was arrived at before that is in
-[`brainstorm/`](https://github.com/FixemBCN/MCP-Bifrost/blob/main/brainstorm/)
-and [`docs/critical-review.md`](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/critical-review.md).
+[`brainstorm/`](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/brainstorm/)
+and [`docs/critical-review.md`](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/critical-review.md).
 
 ---
 
@@ -524,14 +658,14 @@ and [`docs/critical-review.md`](https://github.com/FixemBCN/MCP-Bifrost/blob/mai
 
 | Document | What it is |
 |---|---|
-| [Manual](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/manual.md) | what it is, what it can do, how to install it, and what you are responsible for |
-| [Architecture](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/architecture.md) | what gets built and why |
-| [Critical review](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/critical-review.md) | a fresh-eyes pass hunting for reasons this fails — twelve findings, two later refuted by measurement |
-| [Calibration results](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/calibration.md) | what the worker actually did when asked |
-| [Comparison](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/comparison.md) | how this sits next to Aider, Serena and fast-apply — and where they win |
-| [Licensing](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/licensing.md) | what we consume, what we grant |
+| [Manual](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/manual.md) | what it is, what it can do, how to install it, and what you are responsible for |
+| [Architecture](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/architecture.md) | what gets built and why |
+| [Critical review](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/critical-review.md) | a fresh-eyes pass hunting for reasons this fails — twelve findings, two later refuted by measurement |
+| [Calibration results](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/calibration.md) | what the worker actually did when asked |
+| [Comparison](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/comparison.md) | how this sits next to Aider, Serena and fast-apply — and where they win |
+| [Licensing](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/licensing.md) | what we consume, what we grant |
 
-[`brainstorm/`](https://github.com/FixemBCN/MCP-Bifrost/blob/main/brainstorm/) holds the working record: the original spec, the
+[`brainstorm/`](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/brainstorm/) holds the working record: the original spec, the
 design journal across five revisions, the adversarial review, and the
 calibration results. `docs/` is the reference and wins where the two differ.
 
@@ -542,7 +676,7 @@ calibration results. `docs/` is the reference and wins where the two differ.
 This tool edits your source files automatically using a language model.
 Apache 2.0 means it is provided **as is, without warranty**: you are
 responsible for what it does to your code. Read the diffs, run your tests,
-deploy on purpose. The [manual](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/manual.md#responsibility) is specific
+deploy on purpose. The [manual](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/manual.md#responsibility) is specific
 about what the gates do and do not catch.
 
 ## Contributing
@@ -552,11 +686,11 @@ something here is wrong. This project has already deleted one validation gate
 for being tautological and refuted two of its own claims with measurement.
 
 One convention, and it is the one that matters: **every test must be able to
-fail.** Details in the [manual](https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/manual.md#contributing).
+fail.** Details in the [manual](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/manual.md#contributing).
 
 ## License
 
-[Apache License 2.0](https://github.com/FixemBCN/MCP-Bifrost/blob/main/LICENSE).
+[Apache License 2.0](https://github.com/ArnauFerma/MCP-Bifrost/blob/main/LICENSE).
 
 Built on the [Model Context Protocol](https://modelcontextprotocol.io),
 MIT-licensed by Anthropic, PBC. MCP-Bifrost is an independent project and is

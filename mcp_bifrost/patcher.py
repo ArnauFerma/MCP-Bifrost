@@ -226,9 +226,17 @@ def insert_at(path: Path, at: int, block: bytes, anchor_src: bytes,
 
 
 def run_verify(cwd: Path, command: str, timeout: int = 120) -> tuple[bool, str]:
+    """`run_verify_full` without the exit code: whether it passed, and why."""
+    code, output = run_verify_full(cwd, command, timeout)
+    return code == 0, output
+
+
+def run_verify_full(cwd: Path, command: str,
+                    timeout: int = 120) -> tuple[int, str]:
     """
-    Run a caller-supplied command after a write lands, and report whether it
-    passed.
+    Run a caller-supplied command after a write lands, and return its exit
+    code with its output. A command that timed out or could not start has no
+    exit code; it is reported as -1, which is not a pass.
 
     Shells out rather than shlex-splitting: verification commands are
     typically a whole pipeline ("pytest tests/test_rbl.py -q"), and the
@@ -241,11 +249,11 @@ def run_verify(cwd: Path, command: str, timeout: int = 120) -> tuple[bool, str]:
         proc = subprocess.run(command, shell=True, cwd=str(cwd),
                               capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return False, f"verification command timed out after {timeout}s: {command}"
+        return -1, f"verification command timed out after {timeout}s: {command}"
     except OSError as e:
-        return False, f"verification command failed to start: {e}"
+        return -1, f"verification command failed to start: {e}"
     output = (proc.stdout + proc.stderr).decode("utf-8", "replace").strip()
-    return proc.returncode == 0, output
+    return proc.returncode, output
 
 
 def create(path: Path, content: bytes, adapter) -> Applied | GateResult:
