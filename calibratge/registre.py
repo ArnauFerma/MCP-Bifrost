@@ -14,7 +14,9 @@ Usage:
     python3 registre.py [.bifrost/history.db | .bifrost/efficacy.jsonl] [--detail]
     python3 registre.py .bifrost/history.db --export .bifrost/efficacy.jsonl
 
-Dependencies: none, stdlib only.
+Dependencies: none outside this repository — stdlib plus mcp_bifrost itself,
+imported below for `estimated_saving` so the formula lives in exactly one
+place. It used to be duplicated here; see CHANGELOG 0.1.10.
 """
 
 from __future__ import annotations
@@ -24,16 +26,27 @@ import sqlite3
 import sys
 from pathlib import Path
 
-# Bytes per token, approximated for code. An order-of-magnitude estimate,
-# not a measurement. Adjustable without touching any recorded data.
-BYTES_PER_TOKEN = 3.5
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from mcp_bifrost.status import BYTES_PER_TOKEN  # noqa: E402
+from mcp_bifrost.status import estimated_saving as saving  # noqa: E402
+from mcp_bifrost.status import format_alltime  # noqa: E402
 
 DEFAULT_PATH = Path(".bifrost/history.db")
 
 # Measurement columns. The only ones that reach the export: no free text,
 # which is what would grow the file without helping the count.
-FIELDS = ("ts", "op", "f", "sym", "ok", "src_b", "out_b", "in_b", "resp_b",
-         "tin", "tout", "ms")
+#
+# porta/prompt_ver are what makes the log's rejections answerable rather than
+# anecdotal: "did tightening rule 7 reduce indentation failures?" is a group-
+# by on exactly these two, and nothing else in FIELDS says which prompt
+# produced which outcome. `session` is additive: older exports written before
+# it was added simply parse with it absent, and format_alltime already
+# degrades gracefully when no row carries one (see its sessionless header).
+FIELDS = ("ts", "op", "f", "sym", "ok", "porta", "prompt_ver", "src_b",
+         "out_b", "in_b", "resp_b", "tin", "tout", "ms", "session")
 
 
 def read_sqlite(path: Path) -> list[dict]:
@@ -41,10 +54,16 @@ def read_sqlite(path: Path) -> list[dict]:
     con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     try:
-        rows = con.execute("""
+        # prompt_ver did not always exist (calibratge/registre.py reads the
+        # database file directly, not through PatchLog's own migration), so
+        # an older, un-migrated history.db must not turn into a hard error
+        # just because one column of many is missing.
+        cols = {r[1] for r in con.execute("PRAGMA table_info(patches)")}
+        prompt_ver = "prompt_ver" if "prompt_ver" in cols else "NULL AS prompt_ver"
+        rows = con.execute(f"""
             SELECT ts, op, fitxer AS f, simbol AS sym,
-                   (estat = 'ok') AS ok,
-                   src_b, out_b, in_b, resp_b, tin, tout, ms
+                   (estat = 'ok') AS ok, porta, {prompt_ver},
+                   src_b, out_b, in_b, resp_b, tin, tout, ms, session
             FROM patches ORDER BY ts
         """).fetchall()
     finally:
@@ -71,20 +90,23 @@ def load(path: Path) -> list[dict]:
     return read_jsonl(path)
 
 
-def saving(e: dict) -> float:
+def _as_log_rows(entries: list[dict]) -> list[dict]:
     """
-    Tokens the orchestrator avoided putting into its own context.
+    registre's own vocabulary back into the log's.
 
-    Baseline: what it would have cost for the orchestrator to make the edit
-    itself, which is reading the block and writing it back out.
-
-    UPPER BOUND: if the orchestrator had already read the block in order to
-    formulate the instruction, `src_b` was paid for regardless and the real
-    saving is smaller. The log cannot know — but it should not pretend it can.
+    read_sqlite renames two columns on the way out (`fitxer AS f`,
+    `(estat = 'ok') AS ok`) and the .jsonl export froze those names, so
+    exports written by older runs still carry them. mcp_bifrost.status
+    reads the log's real column names, which is correct -- it is the log's
+    module, and teaching it a second vocabulary would make the shared
+    function the place two shapes have to be kept in sync, which is the
+    drift the consolidation exists to end. So the renaming is undone here,
+    where it was done.
     """
-    would_have_cost = (e.get("src_b", 0) + e.get("out_b", 0)) / BYTES_PER_TOKEN
-    did_cost = (e.get("in_b", 0) + e.get("resp_b", 0)) / BYTES_PER_TOKEN
-    return would_have_cost - did_cost
+    return [{**e,
+             "fitxer": e.get("f"),
+             "estat": "ok" if e.get("ok") else "rebutjat"}
+            for e in entries]
 
 
 def main() -> int:
@@ -129,28 +151,7 @@ def main() -> int:
                   f"{'✓' if e.get('ok') else '✗':3} {saving(e):9,.0f}")
         print()
 
-    total = len(entries)
-    ok = sum(1 for e in entries if e.get("ok"))
-    total_saving = sum(saving(e) for e in entries if e.get("ok"))
-    tin = sum(e.get("tin", 0) for e in entries)
-    tout = sum(e.get("tout", 0) for e in entries)
-    ms = [e["ms"] for e in entries if e.get("ms")]
-
-    # Per operation.
-    by_op: dict[str, int] = {}
-    for e in entries:
-        by_op[e.get("op", "?")] = by_op.get(e.get("op", "?"), 0) + 1
-
-    print(f"  jobs             {total}  ({ok} applied, {total - ok} rejected)")
-    for op, n in sorted(by_op.items(), key=lambda x: -x[1]):
-        print(f"    {op:14} {n}")
-    print(f"  files touched    {len({e.get('f') for e in entries if e.get('ok')})}")
-    if ms:
-        print(f"  time             {sum(ms)/1000:,.0f}s total, "
-              f"{sum(ms)//len(ms):,} ms mean")
-    print(f"  worker tokens    in {tin:,} / out {tout:,}")
-    print(f"  estimated saving ~{total_saving:,.0f} tokens of orchestrator context")
-    print(f"                   (upper bound — see the note in saving())")
+    print(format_alltime(_as_log_rows(entries), db_path=path, detail=True))
     print(f"  log size         {path.stat().st_size:,} bytes")
 
     return 0

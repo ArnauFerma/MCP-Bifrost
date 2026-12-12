@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcp-bifrost"
-version = "0.1.8"
+version = "0.2.0"
 description = "An MCP server that delegates mechanical code edits to a cheap worker model, validates them through a chain of gates, and applies them atomically."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,11 +13,16 @@ license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Arnau Ferrerons Manich" }]
 keywords = ["mcp", "model-context-protocol", "code-generation", "ast", "llm"]
 
-# No runtime dependencies, and that is a design property rather than an
-# oversight: the server speaks JSON-RPC over stdio with the standard library,
-# and each language is parsed by its own official tooling — `php` as an
-# external binary, `ast` from the stdlib. Adding a dependency here would mean
-# giving one of those up.
+# No runtime dependencies resolved at install time. The server speaks
+# JSON-RPC over stdio with the standard library, and every language is
+# analysed by the most faithful tool obtainable for it: `php` as an external
+# binary, `ast` from the stdlib. JavaScript has no official AST-producing
+# tool at all (only `node --check`, which covers syntax validation, itself
+# official and dependency-free) — so its extraction accepts one exception,
+# Acorn, vendored as a single pinned, hash-checked file under
+# mcp_bifrost/languages/vendor/ rather than an `npm`-resolved dependency.
+# See brainstorm/java-javascript-final-plan.md §1 for the reasoning and
+# mcp_bifrost/languages/vendor/PROVENANCE.md for exactly what was vendored.
 dependencies = []
 
 classifiers = [
@@ -28,18 +33,26 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: PHP",
+  "Programming Language :: JavaScript",
+  "Programming Language :: Java",
   "Topic :: Software Development :: Code Generators",
   "Topic :: Software Development :: Quality Assurance",
 ]
 
 [project.urls]
-Homepage = "https://github.com/FixemBCN/MCP-Bifrost"
-Documentation = "https://github.com/FixemBCN/MCP-Bifrost/blob/main/docs/manual.md"
-Source = "https://github.com/FixemBCN/MCP-Bifrost"
-Issues = "https://github.com/FixemBCN/MCP-Bifrost/issues"
+Homepage = "https://github.com/ArnauFerma/MCP-Bifrost"
+Documentation = "https://github.com/ArnauFerma/MCP-Bifrost/blob/main/docs/manual.md"
+Source = "https://github.com/ArnauFerma/MCP-Bifrost"
+Issues = "https://github.com/ArnauFerma/MCP-Bifrost/issues"
 
 [project.scripts]
 mcp-bifrost = "mcp_bifrost.server:main"
+mcp-bifrost-status = "mcp_bifrost.statuscli:main"
+mcp-bifrost-worker = "mcp_bifrost.entitycli:main"
+mcp-bifrost-vor = "mcp_bifrost.vorcli:main"
+vor = "mcp_bifrost.vorcli:vor_main"
+mcp-bifrost-collector = "mcp_bifrost.collector:main"
+mcp-bifrost-sync = "mcp_bifrost.sync:main"
 
 [tool.setuptools]
 # Explicit rather than discovered: `tests`, `calibratge` and `brainstorm` are
@@ -51,4 +64,9 @@ packages = ["mcp_bifrost", "mcp_bifrost.languages"]
 # wheel without it installs cleanly and then fails at runtime on every PHP
 # operation, which is the worst shape a packaging bug can take. There is a
 # test that opens the installed copy for exactly this reason.
-"mcp_bifrost.languages" = ["*.php"]
+#
+# "vendor/*" ships the vendored Acorn parser (and its license text and
+# provenance record) that extract.js needs — the same failure shape as a
+# missing extract.php, and the same reason it is listed explicitly here
+# rather than relying on discovery.
+"mcp_bifrost.languages" = ["*.php", "*.js", "*.java", "vendor/*"]

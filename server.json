@@ -1,18 +1,18 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.FixemBCN/mcp-bifrost",
-  "description": "Delegate bulk code edits to a cheap worker model. Gated, atomic. PHP and Python.",
+  "name": "io.github.ArnauFerma/mcp-bifrost",
+  "description": "Delegate bulk code edits to a cheap worker model. Gated, atomic. PHP, Python, Java and JavaScript.",
   "repository": {
-    "url": "https://github.com/FixemBCN/MCP-Bifrost",
+    "url": "https://github.com/ArnauFerma/MCP-Bifrost",
     "source": "github"
   },
-  "version": "0.1.8",
+  "version": "0.2.0",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "mcp-bifrost",
-      "version": "0.1.8",
+      "version": "0.2.0",
       "transport": {
         "type": "stdio"
       },
@@ -36,6 +36,11 @@
         {
           "name": "BIFROST_DB",
           "description": "Path to the operational log. Defaults to .bifrost/history.db in the working directory.",
+          "isRequired": false
+        },
+        {
+          "name": "BIFROST_GITLEAKS",
+          "description": "Second secret scan with gitleaks (8.19+) before anything is sent: auto (default, if installed), off, or required.",
           "isRequired": false
         }
       ]

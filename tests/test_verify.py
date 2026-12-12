@@ -149,5 +149,123 @@ class CreateFileVerifyTest(EngineVerifyTestBase):
         engine.close()
 
 
+class RecordingWorker:
+    """Always returns the same successful output; records every payload it
+    was called with, so a test can inspect what context a retry received."""
+
+    def __init__(self, out: str) -> None:
+        self.out = out
+        self.calls: list[dict] = []
+
+    def run(self, payload: dict) -> WorkerResult:
+        self.calls.append(payload)
+        return WorkerResult(
+            ok=True, out=self.out, why="stub", diff_stat="+0/-0", error=None,
+            ms=1, tokens_in=5, tokens_out=5, cache_hit=0, request_bytes=0,
+            response_bytes=0,
+        )
+
+
+def _counting_verify_command(counter_file: Path, succeed_on: int) -> str:
+    """A shell command that fails until it has been run `succeed_on` times,
+    writing VERIFY_ATTEMPT_<n> to stderr each time so a test can look for
+    which attempt's output a retry received."""
+    return (
+        f'n=$(cat "{counter_file}" 2>/dev/null || echo 0); '
+        f'n=$((n+1)); echo "$n" > "{counter_file}"; '
+        f'echo "VERIFY_ATTEMPT_$n" 1>&2; '
+        f'test "$n" -ge {succeed_on}'
+    )
+
+
+class FixSymbolVerifyRetryTest(EngineVerifyTestBase):
+    def setUp(self):
+        super().setUp()
+        self.target = commit_file(self.repo, "calc.py", MODULE.encode())
+
+    def test_retry_hands_previous_failure_output_back_as_context(self):
+        worker = RecordingWorker("def add(a, b):\n    return int(a) + int(b)")
+        engine = self.make_engine(worker)
+        counter = Path(self._tmp.name) / "counter"
+        outcome = engine.fix_symbol(
+            str(self.target), "add", "coerce operands",
+            verify=_counting_verify_command(counter, succeed_on=2))
+
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertEqual(2, len(worker.calls))
+        self.assertEqual([], worker.calls[0]["ctx"])
+        self.assertTrue(
+            any("VERIFY_ATTEMPT_1" in c for c in worker.calls[1]["ctx"]),
+            worker.calls[1]["ctx"])
+        engine.close()
+
+    def test_retries_are_bounded_and_final_failure_is_returned(self):
+        worker = RecordingWorker("def add(a, b):\n    return int(a) + int(b)")
+        engine = self.make_engine(worker)
+        outcome = engine.fix_symbol(
+            str(self.target), "add", "coerce operands",
+            verify="echo ALWAYS_FAILS 1>&2; exit 1")
+
+        self.assertFalse(outcome.ok)
+        self.assertEqual(outcome.gate, "verify")
+        self.assertIn("ALWAYS_FAILS", outcome.message)
+        # Default verify_retries=2: the initial attempt plus two retries.
+        self.assertEqual(3, len(worker.calls))
+        self.assertEqual(MODULE, self.target.read_text())
+        engine.close()
+
+    def test_verify_retries_zero_keeps_the_original_one_shot_behaviour(self):
+        worker = RecordingWorker("def add(a, b):\n    return int(a) + int(b)")
+        db_path = Path(self._tmp.name) / "log.sqlite3"
+        engine = Engine(worker=worker, db_path=db_path, entropy_scan=False,
+                        verify_retries=0)
+        outcome = engine.fix_symbol(
+            str(self.target), "add", "coerce operands",
+            verify="echo NO_RETRY 1>&2; exit 1")
+
+        self.assertFalse(outcome.ok)
+        self.assertEqual(1, len(worker.calls))
+        engine.close()
+
+
+class CreateFileVerifyRetryTest(EngineVerifyTestBase):
+    def test_retry_hands_previous_failure_output_back_as_context(self):
+        target = self.repo / "fresh.py"
+        worker = RecordingWorker("def hi():\n    return 'hi'")
+        engine = self.make_engine(worker)
+        counter = Path(self._tmp.name) / "counter"
+        outcome = engine.create_file(
+            str(target), "make a hi function",
+            verify=_counting_verify_command(counter, succeed_on=2))
+
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertTrue(target.is_file())
+        self.assertEqual(2, len(worker.calls))
+        self.assertTrue(
+            any("VERIFY_ATTEMPT_1" in c for c in worker.calls[1]["ctx"]),
+            worker.calls[1]["ctx"])
+        engine.close()
+
+    def test_retries_are_bounded_and_final_failure_deletes_the_file(self):
+        target = self.repo / "fresh.py"
+        worker = RecordingWorker("def hi():\n    return 'hi'")
+        engine = self.make_engine(worker)
+        outcome = engine.create_file(
+            str(target), "make a hi function",
+            verify="echo ALWAYS_FAILS 1>&2; exit 1")
+
+        self.assertFalse(outcome.ok)
+        self.assertEqual(outcome.gate, "verify")
+        self.assertEqual(3, len(worker.calls))
+        self.assertFalse(target.exists())
+        engine.close()
+
+
+
+
+
+
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -31,8 +31,12 @@ if str(_REPO_ROOT) not in sys.path:
 from mcp_bifrost.worker import (  # noqa: E402
     API_URL_BASE,
     MODEL_DEFAULT,
+    QUERY_SYSTEM_PROMPT,
+    REVIEW_SYSTEM_PROMPT,
+    SYSTEM_PROMPT,
     DeepSeekWorker,
     _key_from_file,
+    prompt_version,
     strip_fences,
 )
 from tests.support import StubWorkerServer  # noqa: E402
@@ -45,7 +49,7 @@ class StripFencesTest(unittest.TestCase):
     """The worker is told not to use fences. Models do it anyway."""
 
     def test_a_tagged_fence_is_removed(self):
-        for tag in ("python", "py", "php"):
+        for tag in ("python", "py", "php", "js", "jsx", "javascript", "mjs", "java"):
             with self.subTest(tag=tag):
                 self.assertEqual(
                     "code", strip_fences(f"```{tag}\ncode\n```"))
@@ -259,3 +263,86 @@ class RunTest(unittest.TestCase):
             result = self.worker(stub).run(PAYLOAD)
         self.assertFalse(result.ok)
         self.assertEqual((100, 50), (result.tokens_in, result.tokens_out))
+
+    def test_a_transform_call_carries_a_prompt_ver(self):
+        with StubWorkerServer([{"out": "x"}]) as stub:
+            result = self.worker(stub).run(PAYLOAD)
+        self.assertEqual(prompt_version(SYSTEM_PROMPT), result.prompt_ver)
+
+
+class ModeTest(unittest.TestCase):
+    """
+    `payload["mode"]` selects the system prompt and the JSON key the answer
+    travels in — describe_symbol/summarise_file use "query", the
+    semantic-review gate uses "review". Every existing caller omits `mode`
+    entirely, so the default path (asserted throughout RunTest above) must
+    stay byte-for-byte what it always was; these only cover the branches
+    RunTest cannot reach.
+    """
+
+    def worker(self, stub, **kwargs):
+        return DeepSeekWorker(base_url=stub.base_url, **kwargs)
+
+    def test_query_mode_sends_the_query_prompt_and_reads_out(self):
+        with StubWorkerServer([{"out": "it computes the total"}]) as stub:
+            result = self.worker(stub).run({**PAYLOAD, "mode": "query"})
+            system = stub.requests[0]["body"]["messages"][0]["content"]
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual("it computes the total", result.out)
+        self.assertEqual(QUERY_SYSTEM_PROMPT, system)
+        self.assertNotEqual(SYSTEM_PROMPT, system)
+
+    def test_review_mode_sends_the_review_prompt_and_reads_verdict(self):
+        with StubWorkerServer([{"verdict": "fail", "why": "dropped the retry"}]) as stub:
+            result = self.worker(stub).run({**PAYLOAD, "mode": "review"})
+            system = stub.requests[0]["body"]["messages"][0]["content"]
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual("fail", result.out)
+        self.assertEqual("dropped the retry", result.why)
+        self.assertEqual(REVIEW_SYSTEM_PROMPT, system)
+
+    def test_review_mode_without_a_verdict_is_refused(self):
+        with StubWorkerServer([{"why": "I forgot"}]) as stub:
+            result = self.worker(stub).run({**PAYLOAD, "mode": "review"})
+        self.assertFalse(result.ok)
+        self.assertIn("verdict", result.error)
+
+    def test_an_unrecognised_mode_falls_back_to_transform(self):
+        with StubWorkerServer([{"out": "x"}]) as stub:
+            self.worker(stub).run({**PAYLOAD, "mode": "not-a-real-mode"})
+            system = stub.requests[0]["body"]["messages"][0]["content"]
+        self.assertEqual(SYSTEM_PROMPT, system)
+
+    def test_mode_is_never_sent_on_the_wire(self):
+        """`mode` picks the prompt locally; the prompt already says what the
+        real keys mean, so the wire payload should not carry a key the
+        model was never told about."""
+        with StubWorkerServer([{"out": "x"}]) as stub:
+            self.worker(stub).run({**PAYLOAD, "mode": "query"})
+            sent = stub.payloads[0]
+        self.assertNotIn("mode", sent)
+
+    def test_query_and_review_get_different_prompt_versions(self):
+        with StubWorkerServer([{"out": "a"}, {"verdict": "pass"}]) as stub:
+            w = self.worker(stub)
+            query_result = w.run({**PAYLOAD, "mode": "query"})
+            review_result = w.run({**PAYLOAD, "mode": "review"})
+        self.assertNotEqual(query_result.prompt_ver, review_result.prompt_ver)
+        self.assertEqual(prompt_version(QUERY_SYSTEM_PROMPT),
+                         query_result.prompt_ver)
+        self.assertEqual(prompt_version(REVIEW_SYSTEM_PROMPT),
+                         review_result.prompt_ver)
+
+
+class PromptVersionTest(unittest.TestCase):
+    def test_it_is_deterministic(self):
+        self.assertEqual(prompt_version("hello"), prompt_version("hello"))
+
+    def test_a_single_character_change_changes_it(self):
+        self.assertNotEqual(prompt_version("hello"), prompt_version("hellp"))
+
+    def test_the_three_shipped_prompts_are_pairwise_distinct(self):
+        versions = {prompt_version(SYSTEM_PROMPT),
+                   prompt_version(QUERY_SYSTEM_PROMPT),
+                   prompt_version(REVIEW_SYSTEM_PROMPT)}
+        self.assertEqual(3, len(versions))

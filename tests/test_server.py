@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -195,4 +197,187 @@ class ToolDispatchTest(unittest.TestCase):
         name, args, kwargs = self.engine.calls[-1]
         self.assertEqual("create_file", name)
         self.assertEqual(("n.py", "write it", None, False, None), args)
+
+    def test_describe_symbol_reaches_the_engine_in_order(self):
+        self.server._call("describe_symbol", {
+            "file_path": "a.py", "symbol_name": "Klass.method",
+            "question": "what does it return?", "allow_secrets": True})
+        name, args, kwargs = self.engine.calls[-1]
+        self.assertEqual("describe_symbol", name)
+        self.assertEqual(
+            ("a.py", "Klass.method", "what does it return?", True), args)
+
+    def test_describe_symbol_question_defaults_to_none(self):
+        self.server._call("describe_symbol", {
+            "file_path": "a.py", "symbol_name": "f"})
+        name, args, kwargs = self.engine.calls[-1]
+        self.assertEqual(("a.py", "f", None, False), args)
+
+    def test_summarise_file_reaches_the_engine_in_order(self):
+        self.server._call("summarise_file", {
+            "file_path": "a.py", "question": "what is this?"})
+        name, args, kwargs = self.engine.calls[-1]
+        self.assertEqual("summarise_file", name)
+        self.assertEqual(("a.py", "what is this?", False), args)
+
+    def test_classify_symbols_reaches_the_engine_in_order(self):
+        self.server._call("classify_symbols", {
+            "file_path": "a.py", "question": "touches the DB?",
+            "symbol_names": ["f", "g"], "max_parallel": 3})
+        name, args, kwargs = self.engine.calls[-1]
+        self.assertEqual("classify_symbols", name)
+        self.assertEqual(
+            ("a.py", "touches the DB?", ["f", "g"], 3, False), args)
+
+    def test_classify_symbols_defaults(self):
+        self.server._call("classify_symbols", {
+            "file_path": "a.py", "question": "touches the DB?"})
+        name, args, kwargs = self.engine.calls[-1]
+        self.assertEqual(("a.py", "touches the DB?", None, 6, False), args)
+
+    def test_fix_range_verify_reaches_the_engine_in_order(self):
+        self.server._call("fix_range", {
+            "file_path": "a.py", "start_line": 1, "end_line": 2,
+            "instruction": "rewrite it", "verify": "pytest -q"})
+        name, args, kwargs = self.engine.calls[-1]
+        self.assertEqual("fix_range", name)
+        self.assertEqual(
+            ("a.py", 1, 2, "rewrite it", None, False, "pytest -q"), args)
+
+    def test_insert_symbol_verify_reaches_the_engine_in_order(self):
+        self.server._call("insert_symbol", {
+            "file_path": "a.py", "anchor": "f", "position": "after",
+            "instruction": "add g", "verify": "pytest -q"})
+        name, args, kwargs = self.engine.calls[-1]
+        self.assertEqual("insert_symbol", name)
+        self.assertEqual(
+            ("a.py", "f", "after", "add g", None, False, "pytest -q"), args)
+
+    def test_insert_case_verify_reaches_the_engine_in_order(self):
+        self.server._call("insert_case", {
+            "file_path": "a.php", "after_case": "a",
+            "instruction": "add case b", "verify": "php -l a.php"})
+        name, args, kwargs = self.engine.calls[-1]
+        self.assertEqual("insert_case", name)
+        self.assertEqual(
+            ("a.php", "a", "add case b", None, False, "php -l a.php"), args)
+
+    def test_fix_symbols_verify_reaches_the_engine_in_order(self):
+        self.server._call("fix_symbols", {
+            "targets": [{"file_path": "a.py", "symbol_name": "f"}],
+            "instruction": "rewrite it", "verify": "pytest -q"})
+        name, args, kwargs = self.engine.calls[-1]
+        self.assertEqual("fix_symbols", name)
+        self.assertEqual(
+            ([{"file_path": "a.py", "symbol_name": "f"}], "rewrite it", 6,
+             "pytest -q"), args)
+
+    def test_summarise_files_reaches_the_engine_in_order(self):
+        self.server._call("summarise_files", {
+            "file_paths": ["a.py", "b.py"], "question": "what is this?",
+            "max_parallel": 3})
+        name, args, kwargs = self.engine.calls[-1]
+        self.assertEqual("summarise_files", name)
+        self.assertEqual((["a.py", "b.py"], "what is this?", 3, False), args)
+
+    def test_summarise_files_defaults(self):
+        self.server._call("summarise_files", {"file_paths": ["a.py"]})
+        name, args, kwargs = self.engine.calls[-1]
+        self.assertEqual((["a.py"], None, 6, False), args)
+
+
+
+
+
+
+
+
+class ServerConfigTests(unittest.TestCase):
+    """
+    The server's behaviour must follow the environment, not the other way
+    around. A flag that ignores BIFROST_SEMANTIC_REVIEW would let a
+    developer's shell leak into production; a flag that misreads a value
+    would silently disable a safety gate. These tests pin the mapping
+    between the environment and the Engine's constructor.
+    """
+
+    def setUp(self):
+        from mcp_bifrost import server as server_mod
+        self.server_mod = server_mod
+
+    def test_a_flag_is_off_when_the_variable_is_absent(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BIFROST_SEMANTIC_REVIEW", None)
+            os.environ.pop("BIFROST_SUBSTANCE_GATE", None)
+            self.assertFalse(
+                self.server_mod._flag("BIFROST_SEMANTIC_REVIEW"))
+
+    def test_a_flag_is_on_for_each_accepted_spelling(self):
+        for value in ("1", "true", "TRUE", " true ", "yes", "on"):
+            with self.subTest(value=value):
+                with patch.dict(
+                        os.environ, {"BIFROST_SEMANTIC_REVIEW": value},
+                        clear=False):
+                    self.assertTrue(
+                        self.server_mod._flag("BIFROST_SEMANTIC_REVIEW"))
+
+    def test_a_flag_is_off_for_each_falsy_spelling(self):
+        for value in ("0", "false", "FALSE", "no", "off", ""):
+            with self.subTest(value=value):
+                with patch.dict(
+                        os.environ, {"BIFROST_SEMANTIC_REVIEW": value},
+                        clear=False):
+                    self.assertFalse(
+                        self.server_mod._flag("BIFROST_SEMANTIC_REVIEW"))
+
+    def test_an_unrecognised_value_is_off_and_warns(self):
+        stderr = io.StringIO()
+        with patch.dict(
+                os.environ, {"BIFROST_SEMANTIC_REVIEW": "ture"},
+                clear=False), patch("sys.stderr", stderr):
+            result = self.server_mod._flag("BIFROST_SEMANTIC_REVIEW")
+        self.assertFalse(result)
+        self.assertIn("BIFROST_SEMANTIC_REVIEW", stderr.getvalue())
+
+    def test_the_warning_never_reaches_stdout(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with patch.dict(
+                os.environ, {"BIFROST_SEMANTIC_REVIEW": "ture"},
+                clear=False), patch("sys.stdout", stdout), patch(
+                    "sys.stderr", stderr):
+            self.server_mod._flag("BIFROST_SEMANTIC_REVIEW")
+        self.assertEqual("", stdout.getvalue())
+
+    def test_the_env_vars_reach_the_engine_constructor(self):
+        # The worker is no longer patched here because main() builds a pool whose
+        # workers are constructed lazily, so no credential is needed to reach the
+        # Engine constructor.
+        with patch("mcp_bifrost.server.Engine") as engine_cls, patch(
+                "mcp_bifrost.server.Server"), patch.object(
+                    sys, "argv", ["mcp-bifrost"]), patch.dict(
+                        os.environ, {"BIFROST_SEMANTIC_REVIEW": "1"},
+                        clear=False):
+            os.environ.pop("BIFROST_SUBSTANCE_GATE", None)
+            self.server_mod.main()
+        kwargs = engine_cls.call_args.kwargs
+        self.assertTrue(kwargs["semantic_review"])
+        self.assertFalse(kwargs["substance_gate"])
+
+
+    def test_callee_gate_env_var_reaches_the_engine_constructor(self):
+        # The worker is no longer patched here because main() builds a pool whose
+        # workers are constructed lazily, so no credential is needed to reach the
+        # Engine constructor.
+        with patch("mcp_bifrost.server.Engine") as engine_cls, patch(
+                "mcp_bifrost.server.Server"), patch.object(
+                    sys, "argv", ["mcp-bifrost"]), patch.dict(
+                        os.environ, {"BIFROST_CALLEE_GATE": "1"},
+                        clear=False):
+            self.server_mod.main()
+        kwargs = engine_cls.call_args.kwargs
+        self.assertTrue(kwargs["callee_gate"])
+
+
+
 

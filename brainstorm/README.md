@@ -14,6 +14,7 @@ the part worth learning from.
 | [plan.md](plan.md) | the design, v0.1 → v0.5, with the reasoning behind each revision |
 | [critical-review.md](critical-review.md) | an adversarial pass hunting for reasons this fails — twelve findings |
 | [calibration-results.md](calibration-results.md) | what the worker actually did when handed real code |
+| [delegation-surface.md](delegation-surface.md) | what else could go to the worker, and what could catch it being wrong — exploration, nothing implemented |
 
 ## Why keep it
 

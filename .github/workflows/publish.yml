@@ -1,0 +1,90 @@
+# Publishing a GitHub release publishes the package: PyPI first, then the
+# MCP registry entry that points at it. No token is stored anywhere — both
+# use the workflow's OIDC identity (PyPI trusted publishing; the registry's
+# github-oidc login, which owns the io.github.ArnauFerma namespace).
+#
+# One-time setup on pypi.org (project mcp-bifrost → Publishing): add a
+# trusted publisher for ArnauFerma/MCP-Bifrost, workflow `publish.yml`,
+# environment `pypi`.
+
+name: publish
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  pypi:
+    # The development repository carries this file too; it must never publish.
+    if: github.repository == 'ArnauFerma/MCP-Bifrost'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: The tag, the package and server.json agree on the version
+        # A release tagged v0.2.0 that uploads 0.1.13 cannot be taken back:
+        # PyPI never accepts the same version twice.
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          python3 - "$tag" <<'EOF'
+          import json, sys, tomllib
+          tag = sys.argv[1]
+          py = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          sj = json.load(open("server.json"))
+          found = {"tag": tag, "pyproject": py, "server.json": sj["version"],
+                   "server.json package": sj["packages"][0]["version"]}
+          if len(set(found.values())) != 1:
+              sys.exit(f"version mismatch: {found}")
+          print("version", tag)
+          EOF
+
+      - name: Build
+        run: python3 -m pip install --quiet build && python3 -m build
+
+      - name: The wheel carries the parsers
+        # extract.php, extract.js, Extract.java and the vendored Acorn are
+        # data files; a wheel without them installs and then fails at runtime.
+        run: |
+          python3 -m zipfile -l dist/*.whl > contents.txt
+          for f in extract.php extract.js Extract.java vendor/acorn.js; do
+            grep -q "mcp_bifrost/languages/$f" contents.txt || { echo "::error::wheel lacks $f"; exit 1; }
+          done
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  mcp-registry:
+    needs: pypi
+    if: github.repository == 'ArnauFerma/MCP-Bifrost'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install mcp-publisher (pinned by sha256)
+        run: |
+          v=1.8.26
+          f=mcp-publisher_linux_amd64.tar.gz
+          curl -fsSL -o "$f" "https://github.com/modelcontextprotocol/registry/releases/download/v${v}/${f}"
+          echo "0236fbded8db89b856ac1497158895350e29343e57d6106647ee30cd570af2e6  $f" | sha256sum -c -
+          tar -xzf "$f" mcp-publisher
+
+      - name: Publish server.json
+        # PyPI can take a moment to serve a new version; the registry checks
+        # the package exists (and carries the mcp-name marker in its README).
+        run: |
+          ./mcp-publisher login github-oidc
+          for i in 1 2 3 4 5; do
+            ./mcp-publisher publish && exit 0
+            sleep 30
+          done
+          exit 1

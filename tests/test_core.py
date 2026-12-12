@@ -39,6 +39,7 @@ from mcp_bifrost.languages import (  # noqa: E402
 )
 from mcp_bifrost.languages.php import PhpAdapter  # noqa: E402
 from mcp_bifrost.gates import (  # noqa: E402
+    check_extraction,
     check_offsets,
     check_single_symbol,
     check_size,
@@ -348,6 +349,15 @@ class CheckSubstanceTest(unittest.TestCase):
         result = check_substance(before, after, allow_removal=True)
         self.assertTrue(result)
 
+    def test_a_dropped_await_is_caught_only_with_the_javascript_pattern(self):
+        before = b"function f() {\n    if (await ready) {\n        return 1;\n    }\n    return 0;\n}"
+        after = b"function f() {\n    if (ready) {\n        return 1;\n    }\n    return 0;\n}"
+        result = check_substance(before, after, lang="javascript")
+        self.assertFalse(result, "a dropped await must be caught under the javascript pattern")
+        self.assertIn("await", result.detail)
+        result_php_patterns = check_substance(before, after, lang="php")
+        self.assertTrue(result_php_patterns, "the php keyword set has no await in it, so this documents the historical blind spot the javascript pattern above closes")
+
 
 # ------------------------------------------------------------ 7. check_size
 
@@ -605,6 +615,21 @@ class TestInterpolationBraces(unittest.TestCase):
         self.assertIn(b"return $s;", block)
         self.assertNotIn(b"public function after", block)
 
+    def test_check_extraction_would_have_caught_the_historical_truncation(self):
+        """Simulates the pre-fix extractor's own historical output directly, showing the new check_extraction gate would have rejected it before a single byte reached the worker."""
+        p = self._fixture(
+            '        $s = "Hola {$client[\'nom\']}, benvingut";\n'
+            "        return $s;\n"
+        )
+        sym = self.adapter.find(p, "target")
+        full_block = sym.extract(p.read_bytes())
+        cut = full_block.index(b"}")
+        truncated = full_block[:cut + 1]
+        self.assertNotIn(b"return $s;", truncated)
+        result = check_extraction(self.adapter, truncated)
+        self.assertFalse(result.ok, "check_extraction should have rejected the historically-truncated block")
+        self.assertEqual("extraction", result.gate)
+
     def test_dollar_curly_interpolation(self):
         p = self._fixture('        return "x ${client} y";\n')
         sym = self.adapter.find(p, "target")
@@ -708,11 +733,15 @@ class VersionConsistencyTest(unittest.TestCase):
         for i, pkg in enumerate(server_json["packages"]):
             found[f"server.json:packages[{i}]"] = pkg["version"]
 
+        from mcp_bifrost import __version__
+        found["mcp_bifrost/__init__.py"] = __version__
+
         from mcp_bifrost import server as server_mod
-        m = re.search(r'"serverInfo":\s*\{[^}]*"version":\s*"([^"]+)"',
-                      Path(server_mod.__file__).read_text(encoding="utf-8"))
-        self.assertIsNotNone(m, "serverInfo carries no version literal")
-        found["server.py:serverInfo"] = m.group(1)
+        server_src = Path(server_mod.__file__).read_text(encoding="utf-8")
+        # server.py delegates to the imported constant rather than hardcoding a literal
+        self.assertIn('"version": __version__', server_src,
+                      "serverInfo does not delegate to __version__")
+        found["server.py:serverInfo"] = __version__
 
         disagreeing = {k: v for k, v in found.items() if v != declared}
         self.assertEqual(

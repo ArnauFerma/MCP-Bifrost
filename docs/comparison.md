@@ -4,7 +4,7 @@
 are linked. This kind of page rots — models ship new versions, tools add
 features — so treat anything here as a snapshot of that date and check the
 links before relying on it. If something has gone stale,
-[open an issue](https://github.com/FixemBCN/MCP-Bifrost/issues); a wrong
+[open an issue](https://github.com/ArnauFerma/MCP-Bifrost/issues); a wrong
 comparison is worse than none.
 
 ## The question every tool in this space answers differently
@@ -68,9 +68,10 @@ block. In front of it:
 **Three are on by default, not four.** The substance gate is a coarse
 regex-based check that never fired during calibration, and a gate that
 rejects good patches is worse than one waiting to be armed. Turn it on with
-`substance_gate=True` before bulk work. Saying "four gates protect you" when
-the fourth ships disabled would be the same overstatement RF-1 exists to
-prevent.
+`substance_gate=True` before bulk work (or `BIFROST_SUBSTANCE_GATE=1` for the
+installed server, which has no constructor to pass an argument to). Saying
+"four gates protect you" when the fourth ships disabled would be the same
+overstatement RF-1 exists to prevent.
 
 ## Where the others are better
 
